@@ -12,7 +12,7 @@
 ## 下载方式：完整原生版 vs 创意工坊版
 
 - **完整原生版（推荐体验全部内容）**：  
-  前往 Release 页面下载 [**`ErdtreeTower-2.6.0-v142-Gambler-FullPatch.zip`**](https://github.com/tyh050828/erdtree-tower-gambler/releases/download/v1.0.2/ErdtreeTower-2.6.0-v142-Gambler-FullPatch.zip)
+  前往 Release 页面下载 [**`ErdtreeTower-2.6.0-v142-Gambler-FullPatch.zip`**](https://github.com/tyh050828/erdtree-tower-gambler/releases/download/v1.0.3/ErdtreeTower-2.6.0-v142-Gambler-FullPatch.zip)
 - **创意工坊轻量版**：在黄金树爬塔启动器「创意工坊」中直接点击安装即可（无需覆盖主程序）。
 
 | 对比项 | 完整原生版（GitHub 手动下载） | 创意工坊插件版（`gambler_class_plugin.dll`） |
@@ -46,7 +46,7 @@
 | `6 点（大成功）` | `×2.25` | 触发金色飘字与额外联动 |
 
 - **筹码体系 & 命中爆卢恩**：每持有 `5,000` 卢恩额外 `+3%` 全伤害（最高 `+45%`）；攻击命中 `25%` 概率额外掉落本次伤害约 `12%` 卢恩（`15~600` 点，单目标 `500ms` 冷却）。
-- **左上角实时 HUD 浮窗**（Direct2D 透明置顶，零 DX12 Hook 冲突）：血条下方实时显示 `◆ 赌徒 · 筹码 +xx%`、硬币/孤注状态与骰子大成功/免死飘字。
+- **左上角实时 HUD 浮窗**（Direct2D 透明置顶，零 DX12 Hook 冲突）：血条下方实时显示 `◆ 赌徒 · 筹码 +xx% · 上击 N点 (×M)`、硬币/孤注状态，并且每次命中掷出 `1~6` 点都会实时飘字显示点数、倍率与专属配色。
 
 ## 专属余烬（6 枚）与专属事件
 

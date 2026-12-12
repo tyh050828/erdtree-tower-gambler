@@ -60,6 +60,7 @@ pub(crate) struct GamblerHudState {
     pub coin_used: bool,
     pub all_in: bool,
     pub last_face: u8,
+    pub last_mult_bps: u32,
     pub hook_active: bool,
 }
 
@@ -321,7 +322,8 @@ impl Renderer {
 
         let mut status = format!("赌徒 · 筹码 +{}%", snap.chip_pct);
         if snap.hook_active && snap.last_face > 0 {
-            status.push_str(&format!("  ·  上击 {}点", snap.last_face));
+            let mult = f32::from(snap.last_mult_bps as u16) / 100.0;
+            status.push_str(&format!("  ·  上击 {}点 (×{mult:.2})", snap.last_face));
         }
         if snap.double_coin {
             status.push_str(if snap.coin_used {

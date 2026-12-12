@@ -477,6 +477,19 @@ fn compute_final_damage(damage: i32, mult_bps: u32, chip_pct: u32) -> i32 {
     scaled.max(1)
 }
 
+fn dice_roll_toast(face: u8, mult_bps: u32) -> (String, [u8; 3]) {
+    let mult = f32::from(mult_bps as u16) / 100.0;
+    match face {
+        1 if mult_bps == 0 => ("命运骰子 1 · 哑火 ×0.00！".to_string(), [232, 92, 92]),
+        1 => (format!("命运骰子 1 · ×{mult:.2}"), [224, 146, 118]),
+        2 => (format!("命运骰子 2 · ×{mult:.2}"), [204, 162, 124]),
+        3 => (format!("命运骰子 3 · ×{mult:.2}"), [224, 214, 192]),
+        4 => (format!("命运骰子 4 · ×{mult:.2}"), [152, 214, 162]),
+        5 => (format!("命运骰子 5 · 旺手 ×{mult:.2}"), [242, 214, 134]),
+        _ => (format!("命运骰子 6 · 大成功 ×{mult:.2}"), [255, 212, 96]),
+    }
+}
+
 /// 双面硬币受击减伤：50% 触发；70%→减伤20%、20%→减伤50%、10%→免伤100%
 pub fn double_coin_reduced_damage(damage: i32, roll_trigger: u64, roll_tier: u64) -> Option<(i32, u8)> {
     if damage <= 0 || (roll_trigger % 100) >= 50 {
@@ -546,17 +559,11 @@ fn gambler_damage_filter(
             LAST_ROLL_AT_MS.store(now, Ordering::Release);
             LAST_ROLL_FACE.store(face, Ordering::Release);
             LAST_ROLL_MULT_BPS.store(mult_bps, Ordering::Release);
-            if face == 1 && mult_bps == 0 {
-                hud::push_toast("命运骰子 1 · 哑火 ×0.00！", [228, 104, 104]);
-            } else if face == 6 {
-                if cfg.sharp_edges {
-                    PENDING_STAMINA_ADD.fetch_add(25, Ordering::Relaxed);
-                }
-                hud::push_toast(
-                    format!("命运骰子 6 · 大成功 ×{:.2}", f32::from(mult_bps as u16) / 100.0),
-                    [245, 204, 110],
-                );
+            if face == 6 && cfg.sharp_edges {
+                PENDING_STAMINA_ADD.fetch_add(25, Ordering::Relaxed);
             }
+            let (msg, color) = dice_roll_toast(face, mult_bps);
+            hud::push_toast(msg, color);
             (face, mult_bps)
         };
 
@@ -691,7 +698,9 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
         }
         COIN_LETHAL_USED.store(false, Ordering::Release);
         PITY_STREAK.store(0, Ordering::Release);
+        LAST_ROLL_AT_MS.store(0, Ordering::Release);
         LAST_ROLL_FACE.store(0, Ordering::Release);
+        LAST_ROLL_MULT_BPS.store(100, Ordering::Release);
         PENDING_RUNES_ADD.store(0, Ordering::Relaxed);
         PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
         PENDING_EVENT_RUNES_DELTA.store(0, Ordering::Relaxed);
@@ -949,6 +958,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             coin_used: COIN_LETHAL_USED.load(Ordering::Relaxed),
             all_in: (flags & BIT_ALL_IN) != 0,
             last_face: LAST_ROLL_FACE.load(Ordering::Relaxed),
+            last_mult_bps: LAST_ROLL_MULT_BPS.load(Ordering::Relaxed),
             hook_active: hook_ok,
         });
     }));
@@ -967,7 +977,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.0.2".as_ptr(),
+        version: c"1.0.3".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"tyh050828".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1073,11 +1083,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.0.2 Demo (signature before_hp hook + D2D HUD ready)");
+            emit_log("loaded v1.0.3 Demo (signature before_hp hook + D2D HUD ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.0.2 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.0.3 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1171,6 +1181,14 @@ mod tests {
             true,
         );
         assert_eq!(dice_multiplier_bps(6, stacked), 340);
+
+        assert_eq!(dice_roll_toast(1, 0).0, "命运骰子 1 · 哑火 ×0.00！");
+        assert_eq!(dice_roll_toast(1, 50).0, "命运骰子 1 · ×0.50");
+        assert_eq!(dice_roll_toast(2, 50).0, "命运骰子 2 · ×0.50");
+        assert_eq!(dice_roll_toast(3, 100).0, "命运骰子 3 · ×1.00");
+        assert_eq!(dice_roll_toast(4, 150).0, "命运骰子 4 · ×1.50");
+        assert_eq!(dice_roll_toast(5, 200).0, "命运骰子 5 · 旺手 ×2.00");
+        assert_eq!(dice_roll_toast(6, 225).0, "命运骰子 6 · 大成功 ×2.25");
 
         let loaded = DiceConfig::from_flags(BIT_LOADED_DICE, 0, false);
         for i in 0..100 {
