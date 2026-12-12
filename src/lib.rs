@@ -27,18 +27,18 @@ const TOWER_ERR_INVALID_ARG: i32 = -1;
 // 基础职业索引（Class::PLAYABLE 中 2 = 影刃）
 const BASE_CLASS_SAMURAI: u8 = 2;
 
-// 赌徒开局装备（与原版赌徒定义完全一致）
-const GAMBLER_DAGGER_RAW: i32 = 1_030_000;
+// 赌徒开局装备：庆典小镰刀 + 小圆盾 + 黑布风帽 & 帕奇同款皮革三件套
+const GAMBLER_SICKLE_RAW: i32 = 1_060_000;
 const GAMBLER_BUCKLER_RAW: i32 = 30_000_000;
-const GAMBLER_HOOD_RAW: u32 = 740_000;
-const GAMBLER_EXTRA_ARMOR_IDS: [u32; 3] = [740_100, 740_200, 740_300];
+const GAMBLER_HOOD_RAW: u32 = 1_400_000;
+const GAMBLER_EXTRA_ARMOR_IDS: [u32; 3] = [1_400_100, 1_400_200, 1_400_300];
 const GAMBLER_TALISMAN: u32 = 1110;
 const GAMBLER_STAT: u32 = 12;
 const GAMBLER_LEVEL: u32 = 17;
 
-// 原版宿主 items::give 单批限制 <= 2 项；慈悲短剑由影刃模板自带，剩余防具在 on_tick 逐件补发
+// 原版宿主 items::give 单批限制 <= 2 项；小圆盾与皮革三件套在 on_tick 逐件补发
 static STARTING_ITEMS: [[i32; 3]; 2] = [
-    [GAMBLER_BUCKLER_RAW, 1, -1],
+    [GAMBLER_SICKLE_RAW, 1, -1],
     [(0x1000_0000 | GAMBLER_HOOD_RAW) as i32, 1, -1],
 ];
 
@@ -399,7 +399,7 @@ impl DiceConfig {
     }
 
     fn floor_bps(self) -> u16 {
-        if self.sharp_edges { 85 } else { 70 }
+        if self.sharp_edges { 50 } else { 0 }
     }
 
     fn hit_rune_chance(self) -> u8 {
@@ -441,16 +441,16 @@ fn roll_dice_face(roll_u64: u64, streak: u8, cfg: DiceConfig, forced_jackpot: bo
 
 fn dice_multiplier_bps(face: u8, cfg: DiceConfig) -> u32 {
     let mut bps = match face {
-        1 => u32::from(cfg.floor_bps().max(70)),
-        2 => 95,
-        3 => 105,
-        4 => 115,
-        5 => 145,
-        _ => 200,
+        1 => u32::from(cfg.floor_bps()),
+        2 => 50,
+        3 => 100,
+        4 => 150,
+        5 => 200,
+        _ => 225,
     };
     if cfg.all_in {
         if face == 6 {
-            bps = 250;
+            bps = 275;
         } else {
             bps = bps.max(115);
         }
@@ -464,6 +464,17 @@ fn dice_multiplier_bps(face: u8, cfg: DiceConfig) -> u32 {
         }
     }
     bps
+}
+
+fn compute_final_damage(damage: i32, mult_bps: u32, chip_pct: u32) -> i32 {
+    if mult_bps == 0 {
+        return 0;
+    }
+    let scaled = (f64::from(damage)
+        * (f64::from(mult_bps) / 100.0)
+        * (1.0 + f64::from(chip_pct) / 100.0))
+        .round() as i32;
+    scaled.max(1)
 }
 
 /// 双面硬币受击减伤：50% 触发；70%→减伤20%、20%→减伤50%、10%→免伤100%
@@ -535,7 +546,9 @@ fn gambler_damage_filter(
             LAST_ROLL_AT_MS.store(now, Ordering::Release);
             LAST_ROLL_FACE.store(face, Ordering::Release);
             LAST_ROLL_MULT_BPS.store(mult_bps, Ordering::Release);
-            if face == 6 {
+            if face == 1 && mult_bps == 0 {
+                hud::push_toast("命运骰子 1 · 哑火 ×0.00！", [228, 104, 104]);
+            } else if face == 6 {
                 if cfg.sharp_edges {
                     PENDING_STAMINA_ADD.fetch_add(25, Ordering::Relaxed);
                 }
@@ -548,11 +561,7 @@ fn gambler_damage_filter(
         };
 
         let chip_pct = chip_bonus_percent(cfg.held_runes);
-        let scaled = (f64::from(damage)
-            * (f64::from(mult_bps) / 100.0)
-            * (1.0 + f64::from(chip_pct) / 100.0))
-            .round() as i32;
-        let final_damage = scaled.max(1);
+        let final_damage = compute_final_damage(damage, mult_bps, chip_pct);
 
         if hit_rune_ready(target_bits, now) {
             let chance = u64::from(cfg.hit_rune_chance());
@@ -632,22 +641,22 @@ fn detect_gambler_inventory(world: &WorldChrMan) -> bool {
         let Some(player) = world.main_player.as_ref() else {
             return false;
         };
-        let Ok(buckler) = ItemId::new(ItemCategory::Weapon, GAMBLER_BUCKLER_RAW as u32) else {
+        let Ok(sickle) = ItemId::new(ItemCategory::Weapon, GAMBLER_SICKLE_RAW as u32) else {
             return false;
         };
         let Ok(hood) = ItemId::new(ItemCategory::Protector, GAMBLER_HOOD_RAW) else {
             return false;
         };
         let data = unsafe { player.player_game_data.as_ref() };
-        let mut has_buckler = false;
+        let mut has_sickle = false;
         let mut has_hood = false;
         for entry in data.equipment.equip_inventory_data.items_data.items() {
-            if entry.item_id == buckler && entry.quantity > 0 {
-                has_buckler = true;
+            if entry.item_id == sickle && entry.quantity > 0 {
+                has_sickle = true;
             } else if entry.item_id == hood && entry.quantity > 0 {
                 has_hood = true;
             }
-            if has_buckler && has_hood {
+            if has_sickle && has_hood {
                 return true;
             }
         }
@@ -843,19 +852,9 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             }
         }
 
-        // 逐件补发其余初始防具（及在缺少时补发慈悲短剑），绕开宿主 items::give > 2 批限制
+        // 逐件补发小圆盾与帕奇同款皮革三件套，绕开宿主 items::give > 2 批限制
         if !kit_done {
-            if let Ok(dagger) = ItemId::new(ItemCategory::Weapon, GAMBLER_DAGGER_RAW as u32) {
-                let has_dagger = data
-                    .equipment
-                    .equip_inventory_data
-                    .items_data
-                    .items()
-                    .any(|e| e.item_id == dagger && e.quantity > 0);
-                if !has_dagger {
-                    give_item(GAMBLER_DAGGER_RAW, 1, -1);
-                }
-            }
+            give_item(GAMBLER_BUCKLER_RAW, 1, -1);
             for &armor_id in &GAMBLER_EXTRA_ARMOR_IDS {
                 give_item((0x1000_0000 | armor_id) as i32, 1, -1);
             }
@@ -968,7 +967,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.0.1".as_ptr(),
+        version: c"1.0.2".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"tyh050828".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -985,7 +984,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         name: c"赌徒 (Demo)".as_ptr(),
         role: c"全能赌客 · 骰子筹码".as_ptr(),
         passive_name: c"命运骰子 / 筹码体系".as_ptr(),
-        passive_desc: c"命中掷 1~6 点(0.70x~2.00x)；每5000卢恩+3%伤(上限45%)；命中25%爆卢恩"
+        passive_desc: c"命中掷 1~6 点(0x/0.5x/1x/1.5x/2x/2.25x，0伤保硬直)；每5000卢恩+3%伤(上限45%)"
             .as_ptr(),
         base_class_index: BASE_CLASS_SAMURAI,
         starting_talisman: GAMBLER_TALISMAN,
@@ -1023,7 +1022,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         TowerEmberDef {
             id: c"tyh050828.gambler:all_in".as_ptr(),
             name: c"孤注一掷".as_ptr(),
-            effect: c"红蓝圣杯瓶与持有卢恩归零\n骰子下限抬高至 ×1.15\n大成功倍率提升至 ×2.50".as_ptr(),
+            effect: c"红蓝圣杯瓶与持有卢恩归零\n骰子下限抬高至 ×1.15\n大成功倍率提升至 ×2.75".as_ptr(),
             quality: 3,
             class_mask,
             weight: 85,
@@ -1031,7 +1030,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         TowerEmberDef {
             id: c"tyh050828.gambler:sharp_edges".as_ptr(),
             name: c"削尖骰角".as_ptr(),
-            effect: c"1 点最低倍率升至 ×0.85\n第 7 击必保底大成功\n掷出 6 点额外回复 25 点精力".as_ptr(),
+            effect: c"1 点最低倍率升至 ×0.50\n第 7 击必保底大成功\n掷出 6 点额外回复 25 点精力".as_ptr(),
             quality: 2,
             class_mask,
             weight: 95,
@@ -1074,11 +1073,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.0.1 Demo (signature before_hp hook + D2D HUD ready)");
+            emit_log("loaded v1.0.2 Demo (signature before_hp hook + D2D HUD ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.0.1 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.0.2 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1143,8 +1142,15 @@ mod tests {
         assert_eq!(roll_dice_face(0, 9, base, false), (6, 0));
         let sharp = DiceConfig::from_flags(BIT_SHARP_EDGES, 0, false);
         assert_eq!(roll_dice_face(0, 6, sharp, false), (6, 0));
-        assert_eq!(dice_multiplier_bps(1, base), 70);
-        assert_eq!(dice_multiplier_bps(1, sharp), 85);
+        assert_eq!(dice_multiplier_bps(1, base), 0);
+        assert_eq!(dice_multiplier_bps(2, base), 50);
+        assert_eq!(dice_multiplier_bps(3, base), 100);
+        assert_eq!(dice_multiplier_bps(4, base), 150);
+        assert_eq!(dice_multiplier_bps(5, base), 200);
+        assert_eq!(dice_multiplier_bps(6, base), 225);
+        assert_eq!(dice_multiplier_bps(1, sharp), 50);
+        assert_eq!(compute_final_damage(1_000, 0, 45), 0);
+        assert_eq!(compute_final_damage(1_000, 225, 0), 2_250);
         assert_eq!(base.hit_rune_chance(), 25);
         assert_eq!(
             DiceConfig::from_flags(BIT_HIGH_ROLLER, 0, true).hit_rune_chance(),
@@ -1155,14 +1161,16 @@ mod tests {
         assert_eq!(dice_multiplier_bps(1, all_in_cfg), 115);
         assert_eq!(dice_multiplier_bps(2, all_in_cfg), 115);
         assert_eq!(dice_multiplier_bps(3, all_in_cfg), 115);
-        assert_eq!(dice_multiplier_bps(6, all_in_cfg), 250);
+        assert_eq!(dice_multiplier_bps(4, all_in_cfg), 150);
+        assert_eq!(dice_multiplier_bps(5, all_in_cfg), 200);
+        assert_eq!(dice_multiplier_bps(6, all_in_cfg), 275);
 
         let stacked = DiceConfig::from_flags(
             BIT_ALL_IN | BIT_HOUSE_CUT | BIT_HIGH_ROLLER,
             30_000,
             true,
         );
-        assert_eq!(dice_multiplier_bps(6, stacked), 315);
+        assert_eq!(dice_multiplier_bps(6, stacked), 340);
 
         let loaded = DiceConfig::from_flags(BIT_LOADED_DICE, 0, false);
         for i in 0..100 {
