@@ -31,18 +31,15 @@ const BASE_CLASS_SAMURAI: u8 = 2;
 const GAMBLER_DAGGER_RAW: i32 = 1_030_000;
 const GAMBLER_BUCKLER_RAW: i32 = 30_000_000;
 const GAMBLER_HOOD_RAW: u32 = 740_000;
-const GAMBLER_ARMOR_IDS: [u32; 4] = [740_000, 740_100, 740_200, 740_300];
+const GAMBLER_EXTRA_ARMOR_IDS: [u32; 3] = [740_100, 740_200, 740_300];
 const GAMBLER_TALISMAN: u32 = 1110;
 const GAMBLER_STAT: u32 = 12;
 const GAMBLER_LEVEL: u32 = 17;
 
-static STARTING_ITEMS: [[i32; 3]; 6] = [
-    [GAMBLER_DAGGER_RAW, 1, -1],
+// 原版宿主 items::give 单批限制 <= 2 项；慈悲短剑由影刃模板自带，剩余防具在 on_tick 逐件补发
+static STARTING_ITEMS: [[i32; 3]; 2] = [
     [GAMBLER_BUCKLER_RAW, 1, -1],
-    [(0x1000_0000 | 740_000) as i32, 1, -1],
-    [(0x1000_0000 | 740_100) as i32, 1, -1],
-    [(0x1000_0000 | 740_200) as i32, 1, -1],
-    [(0x1000_0000 | 740_300) as i32, 1, -1],
+    [(0x1000_0000 | GAMBLER_HOOD_RAW) as i32, 1, -1],
 ];
 
 const ID_EMBER_DOUBLE_COIN: &str = "tyh050828.gambler:double_coin";
@@ -64,6 +61,7 @@ const ALL_EMBER_IDS: [&str; 6] = [
 const ID_EVENT_FATE_TABLE: &str = "tyh050828.gambler:fate_table";
 const KEY_GAMBLER_SEED: &str = "tyh050828.gambler:seed";
 const KEY_STATS_SEED: &str = "tyh050828.gambler:stats_seed";
+const KEY_KIT_SEED: &str = "tyh050828.gambler:kit_seed";
 const KEY_ALL_IN_WIPED: &str = "tyh050828.gambler:all_in_wiped";
 
 const BIT_DOUBLE_COIN: u32 = 1 << 0;
@@ -250,6 +248,7 @@ struct RuntimeState {
     active_seed: Option<u64>,
     not_gambler_seed: Option<u64>,
     stats_applied_seed: Option<u64>,
+    kit_granted_seed: Option<u64>,
     all_in_wiped_seed: Option<u64>,
     last_room_kind: u8,
     last_node_key: Option<(u64, u8, u32)>,
@@ -283,6 +282,11 @@ fn show_notice(msg: &str, duration_ms: u32) {
     if let Ok(c) = CString::new(msg) {
         let _ = (api.show_notice)(c.as_ptr(), duration_ms);
     }
+}
+
+fn give_item(item_id: i32, quantity: i32, ash_of_war: i32) {
+    let Some(api) = api_ref() else { return };
+    let _ = (api.give_item)(item_id, quantity, ash_of_war);
 }
 
 fn has_ember(id: &str) -> bool {
@@ -628,22 +632,22 @@ fn detect_gambler_inventory(world: &WorldChrMan) -> bool {
         let Some(player) = world.main_player.as_ref() else {
             return false;
         };
-        let Ok(dagger) = ItemId::new(ItemCategory::Weapon, GAMBLER_DAGGER_RAW as u32) else {
+        let Ok(buckler) = ItemId::new(ItemCategory::Weapon, GAMBLER_BUCKLER_RAW as u32) else {
             return false;
         };
         let Ok(hood) = ItemId::new(ItemCategory::Protector, GAMBLER_HOOD_RAW) else {
             return false;
         };
         let data = unsafe { player.player_game_data.as_ref() };
-        let mut has_dagger = false;
+        let mut has_buckler = false;
         let mut has_hood = false;
         for entry in data.equipment.equip_inventory_data.items_data.items() {
-            if entry.item_id == dagger && entry.quantity > 0 {
-                has_dagger = true;
+            if entry.item_id == buckler && entry.quantity > 0 {
+                has_buckler = true;
             } else if entry.item_id == hood && entry.quantity > 0 {
                 has_hood = true;
             }
-            if has_dagger && has_hood {
+            if has_buckler && has_hood {
                 return true;
             }
         }
@@ -671,6 +675,7 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
             rt.active_seed = None;
             rt.not_gambler_seed = None;
             rt.stats_applied_seed = None;
+            rt.kit_granted_seed = None;
             rt.all_in_wiped_seed = None;
             rt.last_room_kind = 0;
             rt.last_node_key = None;
@@ -757,7 +762,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let seed = ctx.snapshot.seed;
-        let (is_gambler, stats_done, all_in_done, room_kind) = {
+        let (is_gambler, stats_done, kit_done, all_in_done, room_kind) = {
             let Ok(rt) = runtime_state().lock() else {
                 return;
             };
@@ -769,6 +774,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             (
                 confirmed,
                 rt.stats_applied_seed == Some(seed) || get_state_u64(KEY_STATS_SEED) == Some(seed),
+                rt.kit_granted_seed == Some(seed) || get_state_u64(KEY_KIT_SEED) == Some(seed),
                 rt.all_in_wiped_seed == Some(seed) || get_state_u64(KEY_ALL_IN_WIPED) == Some(seed),
                 rt.last_room_kind,
             )
@@ -834,6 +840,28 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             set_state_u64(KEY_STATS_SEED, seed);
             if let Ok(mut rt) = runtime_state().lock() {
                 rt.stats_applied_seed = Some(seed);
+            }
+        }
+
+        // 逐件补发其余初始防具（及在缺少时补发慈悲短剑），绕开宿主 items::give > 2 批限制
+        if !kit_done {
+            if let Ok(dagger) = ItemId::new(ItemCategory::Weapon, GAMBLER_DAGGER_RAW as u32) {
+                let has_dagger = data
+                    .equipment
+                    .equip_inventory_data
+                    .items_data
+                    .items()
+                    .any(|e| e.item_id == dagger && e.quantity > 0);
+                if !has_dagger {
+                    give_item(GAMBLER_DAGGER_RAW, 1, -1);
+                }
+            }
+            for &armor_id in &GAMBLER_EXTRA_ARMOR_IDS {
+                give_item((0x1000_0000 | armor_id) as i32, 1, -1);
+            }
+            set_state_u64(KEY_KIT_SEED, seed);
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.kit_granted_seed = Some(seed);
             }
         }
 
@@ -940,8 +968,8 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.0.0".as_ptr(),
-        name: c"赌徒职业（Demo） / Gambler Class (Demo)".as_ptr(),
+        version: c"1.0.1".as_ptr(),
+        name: c"赌徒职业（Demo）".as_ptr(),
         author: c"tyh050828".as_ptr(),
         scope: SCOPE_GAMEPLAY,
     };
@@ -1046,16 +1074,15 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.0.0 Demo (signature before_hp hook + D2D HUD ready)");
+            emit_log("loaded v1.0.1 Demo (signature before_hp hook + D2D HUD ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.0.0 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.0.1 Demo in safe fallback mode: {e}"));
         }
     }
 
     hud::start();
-    let _ = GAMBLER_ARMOR_IDS;
     TOWER_OK
 }
 
@@ -1081,6 +1108,7 @@ mod tests {
             ID_EVENT_FATE_TABLE,
             KEY_GAMBLER_SEED,
             KEY_STATS_SEED,
+            KEY_KIT_SEED,
             KEY_ALL_IN_WIPED,
         ]
         .into_iter()
@@ -1089,7 +1117,9 @@ mod tests {
             assert!(valid_sdk_id(id), "invalid id: {id}");
             assert!(id.contains(':'), "missing colon in {id}");
         }
-        assert_eq!(STARTING_ITEMS.len(), 6);
+        assert_eq!(STARTING_ITEMS.len(), 2);
+        assert!(STARTING_ITEMS.len() <= 2, "host items::give rejects batches > 2");
+        assert_eq!(GAMBLER_EXTRA_ARMOR_IDS.len(), 3);
     }
 
     #[test]
