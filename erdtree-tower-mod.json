@@ -1,10 +1,11 @@
 {
   "id": "tyh050828.gambler",
-  "name": "赌徒职业（Demo） / Gambler Class (Demo)",
-  "description": "【Demo 版｜适配：黄金树爬塔 2.6.0+ / 艾尔登法环 2.6.x~2.7.2.0】独立玩法扩展职业「赌徒」：全属性 12 均衡开局（慈悲短剑+小圆盾+暗红风帽套），完整还原命运骰子（1~6 点 0.70x~2.00x + 连黑保底）、筹码体系（持有卢恩增伤最高 +45% + 命中爆卢恩）、4 枚专属余烬（双面硬币/庄家抽水/出千/孤注一掷）、2 枚局内特质余烬与命运赌桌事件，附左上角实时筹码与骰子飘字 HUD。",
+  "name": "赌徒职业（Demo）",
+  "description": "【Demo｜爬塔 2.6.0+ / 法环 2.6.x~2.7.2.0】独立玩法职业：命运骰子（0.7x~2.0x 伤害与连黑保底）、卢恩筹码增伤、4 枚专属余烬、命运赌桌事件与左上角实时 HUD。",
   "author": "tyh050828",
   "version": "1.0.0",
   "scope": "gameplay",
   "api_version": 1,
-  "asset": "gambler_class_plugin.dll"
+  "asset": "gambler_class_plugin.dll",
+  "icon": "icon.png"
 }
