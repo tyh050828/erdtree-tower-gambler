@@ -84,6 +84,37 @@ const CRIT_CHARGE_LATCH_MS: u64 = 1000;
 const R2_CHARGE_HOLD_MS: u64 = 350;
 const HEAVY_CHARGE_SPEFFECT: i32 = 100280;
 
+const TOWER_CLASS_REPLACE_KIT: u32 = 1;
+const TOWER_CLASS_DISABLE_BASE_PASSIVE: u32 = 2;
+const ID_GAMBLER_CLASS: &str = "tyh050828.gambler:gambler";
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TowerClassRulesV1 {
+    pub flags: u32,
+    pub weapons: [u32; 6],
+    pub ammo: [u32; 4],
+    pub ammo_count: [u32; 4],
+    pub armor: [u32; 4],
+    pub spells: [u32; 2],
+}
+
+fn gambler_class_rules() -> TowerClassRulesV1 {
+    TowerClassRulesV1 {
+        flags: TOWER_CLASS_REPLACE_KIT | TOWER_CLASS_DISABLE_BASE_PASSIVE,
+        weapons: [GAMBLER_BUCKLER_RAW as u32, GAMBLER_SICKLE_RAW as u32, 0, 0, 0, 0],
+        ammo: [0; 4],
+        ammo_count: [0; 4],
+        armor: [
+            GAMBLER_HOOD_RAW,
+            GAMBLER_EXTRA_ARMOR_IDS[0],
+            GAMBLER_EXTRA_ARMOR_IDS[1],
+            GAMBLER_EXTRA_ARMOR_IDS[2],
+        ],
+        spells: [0; 2],
+    }
+}
+
 #[repr(C)]
 pub struct TowerModDesc {
     pub id: *const c_char,
@@ -223,11 +254,30 @@ pub struct TowerPluginApiV1 {
     pub register_image: Option<extern "C" fn(i32, *const c_char, *const u8, u32, u32) -> i32>,
     pub set_ember_icon: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
     pub set_class_art: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
+    pub set_class_rules: Option<extern "C" fn(i32, *const c_char, *const TowerClassRulesV1) -> i32>,
+    pub register_class_hooks: Option<extern "C" fn(i32, *const c_char, *const TowerHooksV1) -> i32>,
+    pub get_custom_class_id: Option<extern "C" fn(*mut c_char, u32) -> i32>,
 }
 
 static HOST_API: AtomicUsize = AtomicUsize::new(0);
 static MOD_HANDLE: AtomicI32 = AtomicI32::new(-1);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAS_CLASS_RULES: AtomicBool = AtomicBool::new(false);
+
+fn active_custom_class_id() -> Option<String> {
+    if !HAS_CLASS_RULES.load(Ordering::Acquire) {
+        return None;
+    }
+    let api = api_ref()?;
+    let getter = api.get_custom_class_id?;
+    let mut buf = [0u8; 96];
+    let rc = getter(buf.as_mut_ptr() as *mut c_char, buf.len() as u32);
+    if rc <= 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len() - 1);
+    std::str::from_utf8(&buf[..len]).ok().map(str::to_owned)
+}
 
 // 战斗钩子快路径原子快照（禁止在伤害回调里拿重锁或读写游戏世界对象）
 static RNG_STATE: AtomicU64 = AtomicU64::new(0);
@@ -857,11 +907,15 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
         if let Some(ev_id) = read_cstr(ctx.custom_event_id)
             && ev_id == ID_EVENT_FATE_TABLE
         {
-            let is_gambler = runtime_state()
-                .lock()
-                .ok()
-                .is_some_and(|rt| rt.active_seed == Some(ctx.snapshot.seed))
-                || get_state_u64(KEY_GAMBLER_SEED) == Some(ctx.snapshot.seed);
+            let is_gambler = if HAS_CLASS_RULES.load(Ordering::Acquire) {
+                active_custom_class_id().as_deref() == Some(ID_GAMBLER_CLASS)
+            } else {
+                runtime_state()
+                    .lock()
+                    .ok()
+                    .is_some_and(|rt| rt.active_seed == Some(ctx.snapshot.seed))
+                    || get_state_u64(KEY_GAMBLER_SEED) == Some(ctx.snapshot.seed)
+            };
             if !is_gambler {
                 // 其他职业遇到命运赌桌也可小赌一把：+2,000 卢恩或抽取一枚可用余烬
                 PENDING_EVENT_RUNES_DELTA.fetch_add(2_000, Ordering::Relaxed);
@@ -929,7 +983,39 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             return;
         };
 
-        if !is_gambler {
+        if HAS_CLASS_RULES.load(Ordering::Acquire) {
+            if !is_gambler {
+                match active_custom_class_id().as_deref() {
+                    Some(ID_GAMBLER_CLASS) => {
+                        set_state_u64(KEY_GAMBLER_SEED, seed);
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.active_seed = Some(seed);
+                        }
+                        show_notice(
+                            "【赌徒已就位】命运骰子 & 筹码赌局激活（全属性 12 均衡开局）",
+                            4500,
+                        );
+                        emit_log(format!("gambler v145 run confirmed seed={seed}"));
+                    }
+                    Some(_) => {
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.not_gambler_seed = Some(seed);
+                        }
+                        disable_runtime_hooks();
+                        return;
+                    }
+                    None => {
+                        if ctx.snapshot.in_combat != 0 {
+                            if let Ok(mut rt) = runtime_state().lock() {
+                                rt.not_gambler_seed = Some(seed);
+                            }
+                            disable_runtime_hooks();
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if !is_gambler {
             if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
                 if let Ok(mut rt) = runtime_state().lock() {
                     rt.not_gambler_seed = Some(seed);
@@ -988,8 +1074,8 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             }
         }
 
-        // 逐件补发小圆盾与帕奇同款皮革三件套，绕开宿主 items::give > 2 批限制
-        if !kit_done {
+        // 仅在不支持 TowerClassRulesV1 的旧宿主（v142）下手动补发小圆盾与皮革三件套
+        if !HAS_CLASS_RULES.load(Ordering::Acquire) && !kit_done {
             give_item(GAMBLER_BUCKLER_RAW, 1, -1);
             for &armor_id in &GAMBLER_EXTRA_ARMOR_IDS {
                 give_item((0x1000_0000 | armor_id) as i32, 1, -1);
@@ -1130,6 +1216,8 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     const BASE_V1_SIZE: usize = std::mem::offset_of!(TowerPluginApiV1, register_image);
     const ART_V1_SIZE: usize =
         std::mem::offset_of!(TowerPluginApiV1, set_class_art) + std::mem::size_of::<usize>();
+    const CLASS_RULES_V1_SIZE: usize =
+        std::mem::offset_of!(TowerPluginApiV1, get_custom_class_id) + std::mem::size_of::<usize>();
 
     if api_ref.api_version != API_VERSION || (api_ref.struct_size as usize) < BASE_V1_SIZE {
         return TOWER_ERR_INVALID_ARG;
@@ -1137,7 +1225,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.0.4".as_ptr(),
+        version: c"1.1.0".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1149,6 +1237,16 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     HOST_API.store(api as usize, Ordering::Release);
     MOD_HANDLE.store(handle, Ordering::Release);
 
+    let supports_class_rules = (api_ref.struct_size as usize) >= CLASS_RULES_V1_SIZE
+        && api_ref.set_class_rules.is_some()
+        && api_ref.get_custom_class_id.is_some();
+
+    let (items_ptr, items_len) = if supports_class_rules {
+        (std::ptr::null(), 0u32)
+    } else {
+        (STARTING_ITEMS.as_ptr(), STARTING_ITEMS.len() as u32)
+    };
+
     let custom_class = TowerClassDef {
         id: c"tyh050828.gambler:gambler".as_ptr(),
         name: c"赌徒 (Demo)".as_ptr(),
@@ -1158,10 +1256,17 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
             .as_ptr(),
         base_class_index: BASE_CLASS_SAMURAI,
         starting_talisman: GAMBLER_TALISMAN,
-        starting_items: STARTING_ITEMS.as_ptr(),
-        starting_item_count: STARTING_ITEMS.len() as u32,
+        starting_items: items_ptr,
+        starting_item_count: items_len,
     };
     let _ = (api_ref.register_class)(handle, &custom_class);
+
+    if supports_class_rules && let Some(set_rules) = api_ref.set_class_rules {
+        let rules = gambler_class_rules();
+        if set_rules(handle, c"tyh050828.gambler:gambler".as_ptr(), &rules) == TOWER_OK {
+            HAS_CLASS_RULES.store(true, Ordering::Release);
+        }
+    }
 
     let class_mask = 1u8 << BASE_CLASS_SAMURAI;
     let embers = [
@@ -1294,11 +1399,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.0.4 Demo (signature before_hp hook + D2D HUD ready)");
+            emit_log("loaded v1.1.0 Demo (v145 ClassRules + art + signature before_hp hook ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.0.4 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.1.0 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1337,6 +1442,16 @@ mod tests {
             assert!(valid_sdk_id(id), "invalid id: {id}");
             assert!(id.contains(':'), "missing colon in {id}");
         }
+        assert_eq!(std::mem::size_of::<TowerClassRulesV1>(), 21 * 4);
+        let rules = gambler_class_rules();
+        assert_eq!(rules.flags, TOWER_CLASS_REPLACE_KIT | TOWER_CLASS_DISABLE_BASE_PASSIVE);
+        assert!(
+            rules
+                .weapons
+                .iter()
+                .chain(&rules.armor)
+                .all(|&id| id <= 0x0fff_ffff)
+        );
         assert_eq!(STARTING_ITEMS.len(), 2);
         assert!(STARTING_ITEMS.len() <= 2, "host items::give rejects batches > 2");
         assert_eq!(GAMBLER_EXTRA_ARMOR_IDS.len(), 3);
