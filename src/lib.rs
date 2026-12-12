@@ -1,0 +1,1155 @@
+//! 黄金树爬塔（Erdtree Tower）独立玩法扩展插件（Demo）：赌徒职业（Gambler）。
+//! 基于 Erdtree Tower Plugin SDK v1 (`erdtree_tower_api_v1.h`)，`scope = TOWER_SCOPE_GAMEPLAY`。
+//! 兼容黄金树爬塔 2.6.0+ 与艾尔登法环本体 2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0（零硬编码 RVA，特征码扫描叠加挂钩）。
+
+mod damage_hook;
+mod hud;
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eldenring::cs::{
+    CSFeManHudState, CSFeManImp, FieldInsHandle, ItemCategory, ItemId, WorldChrMan,
+};
+use fromsoftware_shared::FromStatic;
+
+use hud::GamblerHudState;
+
+const API_VERSION: u32 = 1;
+const SCOPE_GAMEPLAY: u32 = 1;
+const TOWER_OK: i32 = 0;
+const TOWER_ERR_INVALID_ARG: i32 = -1;
+
+// 基础职业索引（Class::PLAYABLE 中 2 = 影刃）
+const BASE_CLASS_SAMURAI: u8 = 2;
+
+// 赌徒开局装备（与原版赌徒定义完全一致）
+const GAMBLER_DAGGER_RAW: i32 = 1_030_000;
+const GAMBLER_BUCKLER_RAW: i32 = 30_000_000;
+const GAMBLER_HOOD_RAW: u32 = 740_000;
+const GAMBLER_ARMOR_IDS: [u32; 4] = [740_000, 740_100, 740_200, 740_300];
+const GAMBLER_TALISMAN: u32 = 1110;
+const GAMBLER_STAT: u32 = 12;
+const GAMBLER_LEVEL: u32 = 17;
+
+static STARTING_ITEMS: [[i32; 3]; 6] = [
+    [GAMBLER_DAGGER_RAW, 1, -1],
+    [GAMBLER_BUCKLER_RAW, 1, -1],
+    [(0x1000_0000 | 740_000) as i32, 1, -1],
+    [(0x1000_0000 | 740_100) as i32, 1, -1],
+    [(0x1000_0000 | 740_200) as i32, 1, -1],
+    [(0x1000_0000 | 740_300) as i32, 1, -1],
+];
+
+const ID_EMBER_DOUBLE_COIN: &str = "tyh050828.gambler:double_coin";
+const ID_EMBER_HOUSE_CUT: &str = "tyh050828.gambler:house_cut";
+const ID_EMBER_LOADED_DICE: &str = "tyh050828.gambler:loaded_dice";
+const ID_EMBER_ALL_IN: &str = "tyh050828.gambler:all_in";
+const ID_EMBER_SHARP_EDGES: &str = "tyh050828.gambler:sharp_edges";
+const ID_EMBER_HIGH_ROLLER: &str = "tyh050828.gambler:high_roller";
+
+const ALL_EMBER_IDS: [&str; 6] = [
+    ID_EMBER_DOUBLE_COIN,
+    ID_EMBER_HOUSE_CUT,
+    ID_EMBER_LOADED_DICE,
+    ID_EMBER_ALL_IN,
+    ID_EMBER_SHARP_EDGES,
+    ID_EMBER_HIGH_ROLLER,
+];
+
+const ID_EVENT_FATE_TABLE: &str = "tyh050828.gambler:fate_table";
+const KEY_GAMBLER_SEED: &str = "tyh050828.gambler:seed";
+const KEY_STATS_SEED: &str = "tyh050828.gambler:stats_seed";
+const KEY_ALL_IN_WIPED: &str = "tyh050828.gambler:all_in_wiped";
+
+const BIT_DOUBLE_COIN: u32 = 1 << 0;
+const BIT_HOUSE_CUT: u32 = 1 << 1;
+const BIT_LOADED_DICE: u32 = 1 << 2;
+const BIT_ALL_IN: u32 = 1 << 3;
+const BIT_SHARP_EDGES: u32 = 1 << 4;
+const BIT_HIGH_ROLLER: u32 = 1 << 5;
+
+const DEBOUNCE_MS: u64 = 80;
+const HIT_RUNE_COOLDOWN_MS: u64 = 500;
+const CRIT_CHARGE_LATCH_MS: u64 = 1000;
+const HEAVY_CHARGE_SPEFFECT: i32 = 100280;
+
+#[repr(C)]
+pub struct TowerModDesc {
+    pub id: *const c_char,
+    pub version: *const c_char,
+    pub name: *const c_char,
+    pub author: *const c_char,
+    pub scope: u32,
+}
+
+#[repr(C)]
+pub struct TowerEmberDef {
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub effect: *const c_char,
+    pub quality: u8,
+    pub class_mask: u8,
+    pub weight: u16,
+}
+
+#[repr(C)]
+pub struct TowerClassDef {
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub role: *const c_char,
+    pub passive_name: *const c_char,
+    pub passive_desc: *const c_char,
+    pub base_class_index: u8,
+    pub starting_talisman: u32,
+    pub starting_items: *const [i32; 3],
+    pub starting_item_count: u32,
+}
+
+#[repr(C)]
+pub struct TowerBossAffixDef {
+    pub id: *const c_char,
+    pub title: *const c_char,
+    pub desc: *const c_char,
+    pub weight: u16,
+    pub hp_rate: f32,
+    pub atk_rate: f32,
+    pub damage_cut_rate: f32,
+}
+
+#[repr(C)]
+pub struct TowerEventDef {
+    pub id: *const c_char,
+    pub title: *const c_char,
+    pub desc: *const c_char,
+    pub weight: u16,
+    pub min_act: u8,
+}
+
+#[repr(C)]
+pub struct TowerShopItemDef {
+    pub id: *const c_char,
+    pub item_kind: u8,
+    pub item_id: i32,
+    pub price: i32,
+    pub quantity: i16,
+    pub weight: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TowerRunSnapshot {
+    pub active: u8,
+    pub in_combat: u8,
+    pub act: u8,
+    pub base_class_index: u8,
+    pub node_id: u32,
+    pub seed: u64,
+    pub player_hp: i32,
+    pub player_max_hp: i32,
+    pub player_fp: i32,
+    pub player_max_fp: i32,
+}
+
+#[repr(C)]
+pub struct TowerTickContext {
+    pub snapshot: TowerRunSnapshot,
+    pub uptime_ms: u64,
+}
+
+#[repr(C)]
+pub struct TowerRunContext {
+    pub snapshot: TowerRunSnapshot,
+}
+
+#[repr(C)]
+pub struct TowerRoomContext {
+    pub snapshot: TowerRunSnapshot,
+    pub room_kind: u8,
+    pub cleared: u8,
+    pub custom_event_id: *const c_char,
+}
+
+#[repr(C)]
+pub struct TowerHitContext {
+    pub target_is_player: u8,
+    pub attacker_is_player: u8,
+    pub damage: i32,
+    pub hp_before: i32,
+}
+
+#[repr(C)]
+pub struct TowerHooksV1 {
+    pub on_tick: Option<extern "C" fn(*const TowerTickContext)>,
+    pub on_run_start: Option<extern "C" fn(*const TowerRunContext)>,
+    pub on_room_enter: Option<extern "C" fn(*const TowerRoomContext)>,
+    pub on_room_clear: Option<extern "C" fn(*const TowerRoomContext)>,
+    pub on_damage_hit: Option<extern "C" fn(*const TowerHitContext)>,
+    pub on_player_dodge: Option<extern "C" fn(*const TowerTickContext)>,
+}
+
+#[repr(C)]
+pub struct TowerPluginApiV1 {
+    pub api_version: u32,
+    pub struct_size: u32,
+    pub register_mod: extern "C" fn(*const TowerModDesc) -> i32,
+    pub log_message: extern "C" fn(i32, *const c_char),
+    pub register_ember: extern "C" fn(i32, *const TowerEmberDef) -> i32,
+    pub register_class: extern "C" fn(i32, *const TowerClassDef) -> i32,
+    pub register_boss_affix: extern "C" fn(i32, *const TowerBossAffixDef) -> i32,
+    pub register_event: extern "C" fn(i32, *const TowerEventDef) -> i32,
+    pub register_shop_item: extern "C" fn(i32, *const TowerShopItemDef) -> i32,
+    pub register_hooks: extern "C" fn(i32, *const TowerHooksV1) -> i32,
+    pub give_item: extern "C" fn(i32, i32, i32) -> i32,
+    pub apply_player_speffect: extern "C" fn(i32) -> i32,
+    pub remove_player_speffect: extern "C" fn(i32) -> i32,
+    pub show_notice: extern "C" fn(*const c_char, u32) -> i32,
+    pub has_custom_ember: extern "C" fn(*const c_char) -> i32,
+    pub grant_custom_ember: extern "C" fn(*const c_char) -> i32,
+    pub get_custom_state: extern "C" fn(*const c_char, *mut c_char, u32) -> i32,
+    pub set_custom_state: extern "C" fn(*const c_char, *const c_char) -> i32,
+    pub query_run_snapshot: extern "C" fn(*mut TowerRunSnapshot) -> i32,
+    pub register_fmg_text: extern "C" fn(i32, *const c_char) -> i32,
+}
+
+static HOST_API: AtomicUsize = AtomicUsize::new(0);
+static MOD_HANDLE: AtomicI32 = AtomicI32::new(-1);
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+// 战斗钩子快路径原子快照（禁止在伤害回调里拿重锁或读写游戏世界对象）
+static RNG_STATE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static OWNER_BITS: AtomicU64 = AtomicU64::new(0);
+static OWNER_ADDR: AtomicUsize = AtomicUsize::new(0);
+static HELD_RUNES: AtomicU32 = AtomicU32::new(0);
+static EMBER_FLAGS: AtomicU32 = AtomicU32::new(0);
+static IN_BOSS: AtomicBool = AtomicBool::new(false);
+static UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+
+static CRIT_OR_CHARGE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static COIN_LETHAL_USED: AtomicBool = AtomicBool::new(false);
+static PITY_STREAK: AtomicU8 = AtomicU8::new(0);
+static LAST_ROLL_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_ROLL_FACE: AtomicU8 = AtomicU8::new(0);
+static LAST_ROLL_MULT_BPS: AtomicU32 = AtomicU32::new(100);
+
+// 由伤害回调入队、在主线程 on_tick 中安全落盘到 PlayerGameData / ChrIns 的增量
+static PENDING_RUNES_ADD: AtomicU32 = AtomicU32::new(0);
+static PENDING_STAMINA_ADD: AtomicI32 = AtomicI32::new(0);
+static PENDING_EVENT_RUNES_DELTA: AtomicI32 = AtomicI32::new(0);
+static PENDING_PCT_CUT_BPS: AtomicU16 = AtomicU16::new(0);
+static HIT_RUNE_COOLDOWNS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+static RUNTIME: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
+
+#[derive(Default)]
+struct RuntimeState {
+    active_seed: Option<u64>,
+    not_gambler_seed: Option<u64>,
+    stats_applied_seed: Option<u64>,
+    all_in_wiped_seed: Option<u64>,
+    last_room_kind: u8,
+    last_node_key: Option<(u64, u8, u32)>,
+}
+
+fn runtime_state() -> &'static Mutex<RuntimeState> {
+    RUNTIME.get_or_init(|| Mutex::new(RuntimeState::default()))
+}
+
+fn hit_cooldowns() -> &'static Mutex<HashMap<u64, u64>> {
+    HIT_RUNE_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn api_ref() -> Option<&'static TowerPluginApiV1> {
+    let ptr = HOST_API.load(Ordering::Acquire) as *const TowerPluginApiV1;
+    unsafe { ptr.as_ref() }
+}
+
+pub(crate) fn emit_log(msg: impl Into<String>) {
+    let Some(api) = api_ref() else { return };
+    let handle = MOD_HANDLE.load(Ordering::Acquire);
+    if handle >= 0
+        && let Ok(c) = CString::new(msg.into())
+    {
+        (api.log_message)(handle, c.as_ptr());
+    }
+}
+
+fn show_notice(msg: &str, duration_ms: u32) {
+    let Some(api) = api_ref() else { return };
+    if let Ok(c) = CString::new(msg) {
+        let _ = (api.show_notice)(c.as_ptr(), duration_ms);
+    }
+}
+
+fn has_ember(id: &str) -> bool {
+    let Some(api) = api_ref() else { return false };
+    let Ok(c) = CString::new(id) else {
+        return false;
+    };
+    (api.has_custom_ember)(c.as_ptr()) == 1
+}
+
+fn grant_ember(id: &str) {
+    let Some(api) = api_ref() else { return };
+    if let Ok(c) = CString::new(id) {
+        let _ = (api.grant_custom_ember)(c.as_ptr());
+    }
+}
+
+fn get_state_u64(key: &str) -> Option<u64> {
+    let api = api_ref()?;
+    let ckey = CString::new(key).ok()?;
+    let mut buf = [0u8; 64];
+    let rc = (api.get_custom_state)(ckey.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len() as u32);
+    if rc <= 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len() - 1);
+    std::str::from_utf8(&buf[..len]).ok()?.trim().parse::<u64>().ok()
+}
+
+fn set_state_u64(key: &str, val: u64) {
+    let Some(api) = api_ref() else { return };
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val.to_string())) {
+        let _ = (api.set_custom_state)(k.as_ptr(), v.as_ptr());
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn next_rand() -> u64 {
+    let mut cur = RNG_STATE.load(Ordering::Relaxed);
+    if cur == 0 {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0x5eed_cafe_1234_5678, |d| d.as_nanos() as u64)
+            ^ UPTIME_MS.load(Ordering::Relaxed).wrapping_add(1);
+        let _ = RNG_STATE.compare_exchange(0, seed.max(1), Ordering::Relaxed, Ordering::Relaxed);
+        cur = RNG_STATE.load(Ordering::Relaxed);
+    }
+    loop {
+        let next = splitmix64(cur);
+        match RNG_STATE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// 筹码增伤百分比：每携带 5,000 卢恩 +3%，上限 +45%（75,000 卢恩封顶）
+pub fn chip_bonus_percent(held_runes: u32) -> u32 {
+    (held_runes / 5_000).min(15) * 3
+}
+
+/// 命中爆卢恩数值：按最终伤害约 12%，下限 15、上限 600
+pub fn hit_rune_gain(final_damage: i32) -> u32 {
+    if final_damage <= 0 {
+        return 0;
+    }
+    ((i64::from(final_damage) * 12) / 100).clamp(15, 600) as u32
+}
+
+/// 庄家抽水（6 点大成功）：额外掉落本次伤害约 25% 卢恩（上限 1,500）
+pub fn house_cut_rune_gain(final_damage: i32) -> u32 {
+    if final_damage <= 0 {
+        return 0;
+    }
+    ((i64::from(final_damage) * 25) / 100).clamp(1, 1_500) as u32
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DiceConfig {
+    loaded_dice: bool,
+    all_in: bool,
+    house_cut: bool,
+    sharp_edges: bool,
+    high_roller: bool,
+    held_runes: u32,
+    in_boss: bool,
+}
+
+impl DiceConfig {
+    fn from_flags(flags: u32, held_runes: u32, in_boss: bool) -> Self {
+        Self {
+            loaded_dice: (flags & BIT_LOADED_DICE) != 0,
+            all_in: (flags & BIT_ALL_IN) != 0,
+            house_cut: (flags & BIT_HOUSE_CUT) != 0,
+            sharp_edges: (flags & BIT_SHARP_EDGES) != 0,
+            high_roller: (flags & BIT_HIGH_ROLLER) != 0,
+            held_runes,
+            in_boss,
+        }
+    }
+
+    fn pity_threshold(self) -> u8 {
+        if self.sharp_edges { 7 } else { 10 }
+    }
+
+    fn floor_bps(self) -> u16 {
+        if self.sharp_edges { 85 } else { 70 }
+    }
+
+    fn hit_rune_chance(self) -> u8 {
+        if self.high_roller { 35 } else { 25 }
+    }
+}
+
+fn roll_dice_face(roll_u64: u64, streak: u8, cfg: DiceConfig, forced_jackpot: bool) -> (u8, u8) {
+    if forced_jackpot {
+        return (6, 0);
+    }
+    let threshold = cfg.pity_threshold().max(1);
+    if streak + 1 >= threshold {
+        return (6, 0);
+    }
+    let extra_jackpot_pct = if streak >= 4 {
+        u32::from(streak - 3).saturating_mul(15).min(100)
+    } else {
+        0
+    };
+    let face = if extra_jackpot_pct > 0 && (roll_u64 % 100) < u64::from(extra_jackpot_pct) {
+        6
+    } else if cfg.loaded_dice {
+        let r = (roll_u64 >> 8) % 6;
+        if r == 0 {
+            2 + ((roll_u64 >> 16) % 4) as u8
+        } else {
+            (r + 1) as u8
+        }
+    } else {
+        ((roll_u64 % 6) + 1) as u8
+    };
+    if face == 6 {
+        (6, 0)
+    } else {
+        (face, streak.saturating_add(1))
+    }
+}
+
+fn dice_multiplier_bps(face: u8, cfg: DiceConfig) -> u32 {
+    let mut bps = match face {
+        1 => u32::from(cfg.floor_bps().max(70)),
+        2 => 95,
+        3 => 105,
+        4 => 115,
+        5 => 145,
+        _ => 200,
+    };
+    if cfg.all_in {
+        if face == 6 {
+            bps = 250;
+        } else {
+            bps = bps.max(115);
+        }
+    }
+    if face == 6 {
+        if cfg.house_cut && cfg.held_runes >= 30_000 {
+            bps += 35;
+        }
+        if cfg.in_boss && cfg.high_roller {
+            bps += 30;
+        }
+    }
+    bps
+}
+
+/// 双面硬币受击减伤：50% 触发；70%→减伤20%、20%→减伤50%、10%→免伤100%
+pub fn double_coin_reduced_damage(damage: i32, roll_trigger: u64, roll_tier: u64) -> Option<(i32, u8)> {
+    if damage <= 0 || (roll_trigger % 100) >= 50 {
+        return None;
+    }
+    let tier = roll_tier % 100;
+    let (cut_pct, next) = if tier < 70 {
+        (20u8, (i64::from(damage) * 80 / 100).max(1) as i32)
+    } else if tier < 90 {
+        (50u8, (i64::from(damage) * 50 / 100).max(1) as i32)
+    } else {
+        (100u8, 0)
+    };
+    Some((next, cut_pct))
+}
+
+fn hit_rune_ready(target_bits: u64, now: u64) -> bool {
+    let Ok(mut map) = hit_cooldowns().try_lock() else {
+        return false;
+    };
+    if let Some(&last) = map.get(&target_bits)
+        && now.saturating_sub(last) < HIT_RUNE_COOLDOWN_MS
+    {
+        return false;
+    }
+    if map.len() > 64 {
+        map.retain(|_, &mut t| now.saturating_sub(t) < HIT_RUNE_COOLDOWN_MS * 4);
+    }
+    map.insert(target_bits, now);
+    true
+}
+
+fn gambler_damage_filter(
+    target_bits: u64,
+    target_addr: usize,
+    attacker_bits: Option<u64>,
+    hp_before: i32,
+    damage: i32,
+) -> Option<i32> {
+    if !ACTIVE.load(Ordering::Acquire) || damage <= 0 {
+        return None;
+    }
+    let owner = OWNER_BITS.load(Ordering::Acquire);
+    if owner == 0 {
+        return None;
+    }
+
+    // 1) 玩家攻击敌人：命运骰子 + 筹码增伤 + 命中爆卢恩 + 庄家抽水 + 削尖骰角回精
+    if attacker_bits == Some(owner) && target_bits != owner {
+        let flags = EMBER_FLAGS.load(Ordering::Acquire);
+        let held_runes = HELD_RUNES.load(Ordering::Acquire);
+        let in_boss = IN_BOSS.load(Ordering::Acquire);
+        let cfg = DiceConfig::from_flags(flags, held_runes, in_boss);
+        let now = UPTIME_MS.load(Ordering::Acquire).max(1);
+        let forced_jackpot = cfg.loaded_dice && now <= CRIT_OR_CHARGE_UNTIL_MS.load(Ordering::Acquire);
+        let last_at = LAST_ROLL_AT_MS.load(Ordering::Acquire);
+        let (face, mult_bps) = if !forced_jackpot && now.saturating_sub(last_at) < DEBOUNCE_MS {
+            (
+                LAST_ROLL_FACE.load(Ordering::Acquire).max(1),
+                LAST_ROLL_MULT_BPS.load(Ordering::Acquire),
+            )
+        } else {
+            let streak = PITY_STREAK.load(Ordering::Acquire);
+            let (face, next_streak) = roll_dice_face(next_rand(), streak, cfg, forced_jackpot);
+            PITY_STREAK.store(next_streak, Ordering::Release);
+            let mult_bps = dice_multiplier_bps(face, cfg);
+            LAST_ROLL_AT_MS.store(now, Ordering::Release);
+            LAST_ROLL_FACE.store(face, Ordering::Release);
+            LAST_ROLL_MULT_BPS.store(mult_bps, Ordering::Release);
+            if face == 6 {
+                if cfg.sharp_edges {
+                    PENDING_STAMINA_ADD.fetch_add(25, Ordering::Relaxed);
+                }
+                hud::push_toast(
+                    format!("命运骰子 6 · 大成功 ×{:.2}", f32::from(mult_bps as u16) / 100.0),
+                    [245, 204, 110],
+                );
+            }
+            (face, mult_bps)
+        };
+
+        let chip_pct = chip_bonus_percent(cfg.held_runes);
+        let scaled = (f64::from(damage)
+            * (f64::from(mult_bps) / 100.0)
+            * (1.0 + f64::from(chip_pct) / 100.0))
+            .round() as i32;
+        let final_damage = scaled.max(1);
+
+        if hit_rune_ready(target_bits, now) {
+            let chance = u64::from(cfg.hit_rune_chance());
+            if (next_rand() % 100) < chance {
+                PENDING_RUNES_ADD.fetch_add(hit_rune_gain(final_damage), Ordering::Relaxed);
+            }
+        }
+        if face == 6 && cfg.house_cut {
+            PENDING_RUNES_ADD.fetch_add(house_cut_rune_gain(final_damage), Ordering::Relaxed);
+        }
+        return Some(final_damage);
+    }
+
+    // 2) 玩家受击：双面硬币（三档减伤 + 每战一次 50% 致死留 1 血）
+    if target_bits == owner && attacker_bits != Some(owner) {
+        let flags = EMBER_FLAGS.load(Ordering::Acquire);
+        if (flags & BIT_DOUBLE_COIN) == 0 {
+            return None;
+        }
+        let mut effective_damage = damage;
+        let mut modified = false;
+        if let Some((reduced, cut_pct)) =
+            double_coin_reduced_damage(damage, next_rand(), next_rand())
+        {
+            effective_damage = reduced;
+            modified = true;
+            if cut_pct == 100 {
+                hud::push_toast("双面硬币 · 完全免伤！", [245, 224, 148]);
+                return Some(0);
+            }
+        }
+        let owner_addr = OWNER_ADDR.load(Ordering::Acquire);
+        if target_addr != 0
+            && target_addr == owner_addr
+            && hp_before > 0
+            && effective_damage >= hp_before
+            && !COIN_LETHAL_USED.load(Ordering::Acquire)
+            && (next_rand() % 100) < 50
+            && COIN_LETHAL_USED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            hud::push_toast("双面硬币：正面免死 · 保留 1 HP", [245, 204, 110]);
+            return Some(hp_before - 1);
+        }
+        if modified {
+            return Some(effective_damage);
+        }
+    }
+
+    None
+}
+
+fn disable_runtime_hooks() {
+    ACTIVE.store(false, Ordering::Release);
+    OWNER_BITS.store(0, Ordering::Release);
+    OWNER_ADDR.store(0, Ordering::Release);
+    EMBER_FLAGS.store(0, Ordering::Release);
+    IN_BOSS.store(false, Ordering::Release);
+    damage_hook::set_filter(None);
+    hud::update(GamblerHudState::default());
+}
+
+fn read_ember_flags() -> u32 {
+    let mut f = 0;
+    if has_ember(ID_EMBER_DOUBLE_COIN) { f |= BIT_DOUBLE_COIN; }
+    if has_ember(ID_EMBER_HOUSE_CUT) { f |= BIT_HOUSE_CUT; }
+    if has_ember(ID_EMBER_LOADED_DICE) { f |= BIT_LOADED_DICE; }
+    if has_ember(ID_EMBER_ALL_IN) { f |= BIT_ALL_IN; }
+    if has_ember(ID_EMBER_SHARP_EDGES) { f |= BIT_SHARP_EDGES; }
+    if has_ember(ID_EMBER_HIGH_ROLLER) { f |= BIT_HIGH_ROLLER; }
+    f
+}
+
+fn detect_gambler_inventory(world: &WorldChrMan) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(player) = world.main_player.as_ref() else {
+            return false;
+        };
+        let Ok(dagger) = ItemId::new(ItemCategory::Weapon, GAMBLER_DAGGER_RAW as u32) else {
+            return false;
+        };
+        let Ok(hood) = ItemId::new(ItemCategory::Protector, GAMBLER_HOOD_RAW) else {
+            return false;
+        };
+        let data = unsafe { player.player_game_data.as_ref() };
+        let mut has_dagger = false;
+        let mut has_hood = false;
+        for entry in data.equipment.equip_inventory_data.items_data.items() {
+            if entry.item_id == dagger && entry.quantity > 0 {
+                has_dagger = true;
+            } else if entry.item_id == hood && entry.quantity > 0 {
+                has_hood = true;
+            }
+            if has_dagger && has_hood {
+                return true;
+            }
+        }
+        false
+    }))
+    .unwrap_or(false)
+}
+
+fn read_cstr(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut rt) = runtime_state().lock() {
+            rt.active_seed = None;
+            rt.not_gambler_seed = None;
+            rt.stats_applied_seed = None;
+            rt.all_in_wiped_seed = None;
+            rt.last_room_kind = 0;
+            rt.last_node_key = None;
+        }
+        COIN_LETHAL_USED.store(false, Ordering::Release);
+        PITY_STREAK.store(0, Ordering::Release);
+        LAST_ROLL_FACE.store(0, Ordering::Release);
+        PENDING_RUNES_ADD.store(0, Ordering::Relaxed);
+        PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
+        PENDING_EVENT_RUNES_DELTA.store(0, Ordering::Relaxed);
+        PENDING_PCT_CUT_BPS.store(0, Ordering::Relaxed);
+
+        if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
+            disable_runtime_hooks();
+        }
+    }));
+}
+
+extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut rt) = runtime_state().lock() {
+            rt.last_room_kind = ctx.room_kind;
+            let nkey = (ctx.snapshot.seed, ctx.snapshot.act, ctx.snapshot.node_id);
+            if rt.last_node_key != Some(nkey) {
+                rt.last_node_key = Some(nkey);
+                COIN_LETHAL_USED.store(false, Ordering::Release);
+                PITY_STREAK.store(0, Ordering::Release);
+            }
+        }
+
+        if let Some(ev_id) = read_cstr(ctx.custom_event_id)
+            && ev_id == ID_EVENT_FATE_TABLE
+        {
+            let is_gambler = runtime_state()
+                .lock()
+                .ok()
+                .is_some_and(|rt| rt.active_seed == Some(ctx.snapshot.seed))
+                || get_state_u64(KEY_GAMBLER_SEED) == Some(ctx.snapshot.seed);
+            if !is_gambler {
+                // 其他职业遇到命运赌桌也可小赌一把：+2,000 卢恩或抽取一枚可用余烬
+                PENDING_EVENT_RUNES_DELTA.fetch_add(2_000, Ordering::Relaxed);
+                show_notice("【命运赌桌】庄家赠予见面筹码 +2,000 卢恩", 4000);
+                return;
+            }
+            if (next_rand() % 100) < 50 {
+                PENDING_EVENT_RUNES_DELTA.fetch_add(6_000, Ordering::Relaxed);
+                hud::push_toast("命运赌桌：大吉 +6,000 卢恩", [245, 204, 110]);
+                show_notice("【命运赌桌】鸿运当头！直接赢走 +6,000 卢恩筹码", 4500);
+            } else {
+                let unowned: Vec<&str> = ALL_EMBER_IDS
+                    .iter()
+                    .copied()
+                    .filter(|id| !has_ember(id))
+                    .collect();
+                if unowned.is_empty() {
+                    PENDING_EVENT_RUNES_DELTA.fetch_add(3_000, Ordering::Relaxed);
+                    hud::push_toast("命运赌桌：余烬已满 +3,000 卢恩", [245, 204, 110]);
+                    show_notice("【命运赌桌】赌徒余烬已集齐，庄家折现 +3,000 卢恩", 4500);
+                } else {
+                    PENDING_PCT_CUT_BPS.store(25, Ordering::Release);
+                    let pick = unowned[(next_rand() as usize) % unowned.len()];
+                    grant_ember(pick);
+                    hud::push_toast("命运赌桌：以筹码换取赌徒余烬！", [220, 168, 240]);
+                    show_notice("【命运赌桌】押上 25% 持有卢恩，换得一枚赌徒专属余烬！", 4500);
+                }
+            }
+        }
+    }));
+}
+
+extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    UPTIME_MS.store(ctx.uptime_ms, Ordering::Relaxed);
+
+    if ctx.snapshot.active == 0 {
+        disable_runtime_hooks();
+        return;
+    }
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let seed = ctx.snapshot.seed;
+        let (is_gambler, stats_done, all_in_done, room_kind) = {
+            let Ok(rt) = runtime_state().lock() else {
+                return;
+            };
+            if rt.not_gambler_seed == Some(seed) {
+                return;
+            }
+            let confirmed =
+                rt.active_seed == Some(seed) || get_state_u64(KEY_GAMBLER_SEED) == Some(seed);
+            (
+                confirmed,
+                rt.stats_applied_seed == Some(seed) || get_state_u64(KEY_STATS_SEED) == Some(seed),
+                rt.all_in_wiped_seed == Some(seed) || get_state_u64(KEY_ALL_IN_WIPED) == Some(seed),
+                rt.last_room_kind,
+            )
+        };
+
+        let Ok(world) = (unsafe { WorldChrMan::instance_mut() }) else {
+            return;
+        };
+
+        if !is_gambler {
+            if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
+                if let Ok(mut rt) = runtime_state().lock() {
+                    rt.not_gambler_seed = Some(seed);
+                }
+                disable_runtime_hooks();
+                return;
+            }
+            if detect_gambler_inventory(world) {
+                set_state_u64(KEY_GAMBLER_SEED, seed);
+                if let Ok(mut rt) = runtime_state().lock() {
+                    rt.active_seed = Some(seed);
+                }
+                show_notice(
+                    "【赌徒已就位】命运骰子 & 筹码增伤激活（全属性 12 均衡开局）",
+                    4500,
+                );
+                emit_log(format!("gambler run detected seed={seed}"));
+            } else {
+                // 等待开局发装完成前的最初几帧，若进入战斗仍非赌徒才放行
+                if ctx.snapshot.in_combat != 0 {
+                    if let Ok(mut rt) = runtime_state().lock() {
+                        rt.not_gambler_seed = Some(seed);
+                    }
+                    disable_runtime_hooks();
+                }
+                return;
+            }
+        }
+
+        let Some(player) = world.main_player.as_mut() else {
+            disable_runtime_hooks();
+            return;
+        };
+        if player.chr_ins.chr_flags1c5.death_flag() || player.chr_ins.modules.data.hp <= 0 {
+            ACTIVE.store(false, Ordering::Release);
+            damage_hook::set_filter(None);
+            return;
+        }
+
+        let data = unsafe { player.player_game_data.as_mut() };
+
+        // 开局一次性把全 8 项基础属性调整为 12（等级 17），与原版赌徒保持一致
+        if !stats_done {
+            data.vigor = GAMBLER_STAT;
+            data.mind = GAMBLER_STAT;
+            data.endurance = GAMBLER_STAT;
+            data.strength = GAMBLER_STAT;
+            data.dexterity = GAMBLER_STAT;
+            data.intelligence = GAMBLER_STAT;
+            data.faith = GAMBLER_STAT;
+            data.arcane = GAMBLER_STAT;
+            data.level = GAMBLER_LEVEL;
+            set_state_u64(KEY_STATS_SEED, seed);
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.stats_applied_seed = Some(seed);
+            }
+        }
+
+        let flags = read_ember_flags();
+
+        // 孤注一掷：首次生效时清零持有卢恩与圣杯瓶
+        if (flags & BIT_ALL_IN) != 0 && !all_in_done {
+            data.rune_count = 0;
+            data.max_hp_flask = 0;
+            data.max_fp_flask = 0;
+            set_state_u64(KEY_ALL_IN_WIPED, seed);
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.all_in_wiped_seed = Some(seed);
+            }
+            hud::push_toast("孤注一掷：圣杯瓶与卢恩归零！", [235, 92, 78]);
+            show_notice("【孤注一掷】圣杯瓶与持有卢恩清零！骰子下限 ×1.15 · 大成功 ×2.50", 4500);
+        }
+
+        // 主线程安全落盘卢恩与精力增量
+        let pct_cut = PENDING_PCT_CUT_BPS.swap(0, Ordering::AcqRel);
+        if pct_cut > 0 {
+            let cut = ((u64::from(data.rune_count) * u64::from(pct_cut)) / 100) as u32;
+            data.rune_count = data.rune_count.saturating_sub(cut);
+        }
+        let ev_delta = PENDING_EVENT_RUNES_DELTA.swap(0, Ordering::AcqRel);
+        if ev_delta > 0 {
+            data.rune_count = data.rune_count.saturating_add(ev_delta as u32).min(999_999_999);
+        } else if ev_delta < 0 {
+            data.rune_count = data.rune_count.saturating_sub(ev_delta.unsigned_abs());
+        }
+        let rune_add = PENDING_RUNES_ADD.swap(0, Ordering::AcqRel);
+        if rune_add > 0 {
+            data.rune_count = data.rune_count.saturating_add(rune_add).min(999_999_999);
+        }
+        let stam_add = PENDING_STAMINA_ADD.swap(0, Ordering::AcqRel);
+        if stam_add > 0 {
+            let v = &mut player.chr_ins.modules.data;
+            v.stamina = (v.stamina + stam_add).min(v.max_stamina);
+        }
+
+        // 更新「出千」处决/蓄力重击锁存窗口（仅读取 2.6.x/2.7.2.0 一致的 ChrInsModule 字段）
+        let throwing = unsafe {
+            std::ptr::addr_of!(player.chr_ins.modules.throw.throw_node.throw_state)
+                .cast::<u32>()
+                .read()
+        } == 3
+            || player
+                .chr_ins
+                .modules
+                .action_flag
+                .action_modifiers_flags
+                .invincible_during_throw_attacker();
+        let holding_r2 = player.chr_ins.modules.action_request.action_requests.r2();
+        let charging_heavy = player
+            .chr_ins
+            .special_effect
+            .entries()
+            .any(|e| e.param_id == HEAVY_CHARGE_SPEFFECT);
+        if throwing || holding_r2 || charging_heavy {
+            CRIT_OR_CHARGE_UNTIL_MS.store(ctx.uptime_ms.saturating_add(CRIT_CHARGE_LATCH_MS), Ordering::Release);
+        }
+
+        let owner_bits = unsafe {
+            std::ptr::read_unaligned((&player.chr_ins.field_ins_handle as *const FieldInsHandle).cast::<u64>())
+        };
+        OWNER_BITS.store(owner_bits, Ordering::Release);
+        OWNER_ADDR.store(std::ptr::from_ref(&player.chr_ins) as usize, Ordering::Release);
+        HELD_RUNES.store(data.rune_count, Ordering::Release);
+        EMBER_FLAGS.store(flags, Ordering::Release);
+        IN_BOSS.store(room_kind == 3, Ordering::Release);
+
+        let hook_ok = HOOK_INSTALLED.load(Ordering::Acquire);
+        if hook_ok {
+            ACTIVE.store(true, Ordering::Release);
+            damage_hook::set_filter(Some(gambler_damage_filter));
+        }
+
+        let fe_visible = unsafe { CSFeManImp::instance() }
+            .ok()
+            .is_none_or(|fe| fe.hud_state != CSFeManHudState::HideAll);
+
+        hud::update(GamblerHudState {
+            visible: fe_visible,
+            chip_pct: chip_bonus_percent(data.rune_count),
+            double_coin: (flags & BIT_DOUBLE_COIN) != 0,
+            coin_used: COIN_LETHAL_USED.load(Ordering::Relaxed),
+            all_in: (flags & BIT_ALL_IN) != 0,
+            last_face: LAST_ROLL_FACE.load(Ordering::Relaxed),
+            hook_active: hook_ok,
+        });
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32 {
+    let Some(api_ref) = (unsafe { api.as_ref() }) else {
+        return TOWER_ERR_INVALID_ARG;
+    };
+    if api_ref.api_version != API_VERSION
+        || (api_ref.struct_size as usize) < std::mem::size_of::<TowerPluginApiV1>()
+    {
+        return TOWER_ERR_INVALID_ARG;
+    }
+
+    let desc = TowerModDesc {
+        id: c"tyh050828.gambler".as_ptr(),
+        version: c"1.0.0".as_ptr(),
+        name: c"赌徒职业（Demo） / Gambler Class (Demo)".as_ptr(),
+        author: c"tyh050828".as_ptr(),
+        scope: SCOPE_GAMEPLAY,
+    };
+    let handle = (api_ref.register_mod)(&desc);
+    if handle < 0 {
+        return handle;
+    }
+    HOST_API.store(api as usize, Ordering::Release);
+    MOD_HANDLE.store(handle, Ordering::Release);
+
+    let custom_class = TowerClassDef {
+        id: c"tyh050828.gambler:gambler".as_ptr(),
+        name: c"赌徒 (Demo)".as_ptr(),
+        role: c"全能赌客 · 骰子筹码".as_ptr(),
+        passive_name: c"命运骰子 / 筹码体系".as_ptr(),
+        passive_desc: c"命中掷 1~6 点(0.70x~2.00x)；每5000卢恩+3%伤(上限45%)；命中25%爆卢恩"
+            .as_ptr(),
+        base_class_index: BASE_CLASS_SAMURAI,
+        starting_talisman: GAMBLER_TALISMAN,
+        starting_items: STARTING_ITEMS.as_ptr(),
+        starting_item_count: STARTING_ITEMS.len() as u32,
+    };
+    let _ = (api_ref.register_class)(handle, &custom_class);
+
+    let class_mask = 1u8 << BASE_CLASS_SAMURAI;
+    let embers = [
+        TowerEmberDef {
+            id: c"tyh050828.gambler:double_coin".as_ptr(),
+            name: c"双面硬币".as_ptr(),
+            effect: c"致死 50% 留1血（每战1次）\n受击 50% 触发硬币减伤\n20%/50%/100% 减伤概率 70%/20%/10%".as_ptr(),
+            quality: 2,
+            class_mask,
+            weight: 120,
+        },
+        TowerEmberDef {
+            id: c"tyh050828.gambler:house_cut".as_ptr(),
+            name: c"庄家抽水".as_ptr(),
+            effect: c"掷出大成功额外掉落本次伤害 25% 卢恩\n持卢恩 ≥ 30000 时\n大成功倍率额外 +0.35".as_ptr(),
+            quality: 2,
+            class_mask,
+            weight: 120,
+        },
+        TowerEmberDef {
+            id: c"tyh050828.gambler:loaded_dice".as_ptr(),
+            name: c"出千".as_ptr(),
+            effect: c"移除骰子 1 点（不再哑火）\n致命一击与蓄力重击\n必定视为大成功（6 点）".as_ptr(),
+            quality: 2,
+            class_mask,
+            weight: 120,
+        },
+        TowerEmberDef {
+            id: c"tyh050828.gambler:all_in".as_ptr(),
+            name: c"孤注一掷".as_ptr(),
+            effect: c"红蓝圣杯瓶与持有卢恩归零\n骰子下限抬高至 ×1.15\n大成功倍率提升至 ×2.50".as_ptr(),
+            quality: 3,
+            class_mask,
+            weight: 85,
+        },
+        TowerEmberDef {
+            id: c"tyh050828.gambler:sharp_edges".as_ptr(),
+            name: c"削尖骰角".as_ptr(),
+            effect: c"1 点最低倍率升至 ×0.85\n第 7 击必保底大成功\n掷出 6 点额外回复 25 点精力".as_ptr(),
+            quality: 2,
+            class_mask,
+            weight: 95,
+        },
+        TowerEmberDef {
+            id: c"tyh050828.gambler:high_roller".as_ptr(),
+            name: c"贪婪庄家".as_ptr(),
+            effect: c"攻击命中爆卢恩概率提升至 35%\nBoss 战内大成功倍率额外 +0.30".as_ptr(),
+            quality: 3,
+            class_mask,
+            weight: 75,
+        },
+    ];
+    for e in &embers {
+        let _ = (api_ref.register_ember)(handle, e);
+    }
+
+    let event = TowerEventDef {
+        id: c"tyh050828.gambler:fate_table".as_ptr(),
+        title: c"命运赌桌".as_ptr(),
+        desc: c"庄家掷出一枚金色筹码：半数概率白赢 6000 卢恩，半数概率押上 25% 卢恩换取赌徒专属余烬".as_ptr(),
+        weight: 90,
+        min_act: 1,
+    };
+    let _ = (api_ref.register_event)(handle, &event);
+
+    let hooks = TowerHooksV1 {
+        on_tick: Some(hook_on_tick),
+        on_run_start: Some(hook_on_run_start),
+        on_room_enter: Some(hook_on_room_enter),
+        on_room_clear: None,
+        on_damage_hit: None,
+        on_player_dodge: None,
+    };
+    let rc = (api_ref.register_hooks)(handle, &hooks);
+    if rc < 0 {
+        return rc;
+    }
+
+    match unsafe { damage_hook::install() } {
+        Ok(()) => {
+            HOOK_INSTALLED.store(true, Ordering::Release);
+            emit_log("loaded v1.0.0 Demo (signature before_hp hook + D2D HUD ready)");
+        }
+        Err(e) => {
+            HOOK_INSTALLED.store(false, Ordering::Release);
+            emit_log(format!("loaded v1.0.0 Demo in safe fallback mode: {e}"));
+        }
+    }
+
+    hud::start();
+    let _ = GAMBLER_ARMOR_IDS;
+    TOWER_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_sdk_id(id: &str) -> bool {
+        (2..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b':'))
+            && !id.starts_with(['.', '_', '-', ':'])
+            && !id.ends_with(['.', '_', '-', ':'])
+    }
+
+    #[test]
+    fn sdk_ids_and_metadata_match_host_validation() {
+        assert!(valid_sdk_id("tyh050828.gambler"));
+        assert!(!"tyh050828.gambler".contains(':'));
+        for id in [
+            "tyh050828.gambler:gambler",
+            ID_EVENT_FATE_TABLE,
+            KEY_GAMBLER_SEED,
+            KEY_STATS_SEED,
+            KEY_ALL_IN_WIPED,
+        ]
+        .into_iter()
+        .chain(ALL_EMBER_IDS)
+        {
+            assert!(valid_sdk_id(id), "invalid id: {id}");
+            assert!(id.contains(':'), "missing colon in {id}");
+        }
+        assert_eq!(STARTING_ITEMS.len(), 6);
+    }
+
+    #[test]
+    fn chip_bonus_and_rune_drops_stay_bounded() {
+        assert_eq!(chip_bonus_percent(0), 0);
+        assert_eq!(chip_bonus_percent(4_999), 0);
+        assert_eq!(chip_bonus_percent(5_000), 3);
+        assert_eq!(chip_bonus_percent(75_000), 45);
+        assert_eq!(chip_bonus_percent(500_000), 45);
+        assert_eq!(hit_rune_gain(0), 0);
+        assert_eq!(hit_rune_gain(50), 15);
+        assert_eq!(hit_rune_gain(1_000), 120);
+        assert_eq!(hit_rune_gain(10_000), 600);
+        assert_eq!(house_cut_rune_gain(1_000), 250);
+        assert_eq!(house_cut_rune_gain(20_000), 1_500);
+    }
+
+    #[test]
+    fn dice_pity_and_ember_modifiers_work() {
+        let base = DiceConfig::from_flags(0, 0, false);
+        assert_eq!(roll_dice_face(0, 9, base, false), (6, 0));
+        let sharp = DiceConfig::from_flags(BIT_SHARP_EDGES, 0, false);
+        assert_eq!(roll_dice_face(0, 6, sharp, false), (6, 0));
+        assert_eq!(dice_multiplier_bps(1, base), 70);
+        assert_eq!(dice_multiplier_bps(1, sharp), 85);
+        assert_eq!(base.hit_rune_chance(), 25);
+        assert_eq!(
+            DiceConfig::from_flags(BIT_HIGH_ROLLER, 0, true).hit_rune_chance(),
+            35
+        );
+
+        let all_in_cfg = DiceConfig::from_flags(BIT_ALL_IN, 0, false);
+        assert_eq!(dice_multiplier_bps(1, all_in_cfg), 115);
+        assert_eq!(dice_multiplier_bps(2, all_in_cfg), 115);
+        assert_eq!(dice_multiplier_bps(3, all_in_cfg), 115);
+        assert_eq!(dice_multiplier_bps(6, all_in_cfg), 250);
+
+        let stacked = DiceConfig::from_flags(
+            BIT_ALL_IN | BIT_HOUSE_CUT | BIT_HIGH_ROLLER,
+            30_000,
+            true,
+        );
+        assert_eq!(dice_multiplier_bps(6, stacked), 315);
+
+        let loaded = DiceConfig::from_flags(BIT_LOADED_DICE, 0, false);
+        for i in 0..100 {
+            let (face, _) = roll_dice_face(i * 17, 0, loaded, false);
+            assert!((2..=6).contains(&face));
+        }
+        assert_eq!(roll_dice_face(1, 0, loaded, true), (6, 0));
+    }
+
+    #[test]
+    fn double_coin_cut_and_lethal_save_behave_correctly() {
+        assert_eq!(double_coin_reduced_damage(1000, 50, 0), None);
+        assert_eq!(double_coin_reduced_damage(1000, 49, 0), Some((800, 20)));
+        assert_eq!(double_coin_reduced_damage(1000, 49, 69), Some((800, 20)));
+        assert_eq!(double_coin_reduced_damage(1000, 49, 70), Some((500, 50)));
+        assert_eq!(double_coin_reduced_damage(1000, 49, 89), Some((500, 50)));
+        assert_eq!(double_coin_reduced_damage(1000, 49, 90), Some((0, 100)));
+        assert_eq!(double_coin_reduced_damage(1000, 49, 99), Some((0, 100)));
+    }
+}
