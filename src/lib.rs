@@ -68,6 +68,7 @@ const KEY_KIT_SEED: &str = "tyh050828.gambler:kit_seed";
 const KEY_ALL_IN_WIPED: &str = "tyh050828.gambler:all_in_wiped";
 const KEY_EARNED_SEED: &str = "tyh050828.gambler:earned_seed";
 const KEY_EARNED_RUNES: &str = "tyh050828.gambler:earned_runes";
+const KEY_LAST_EVENT_NODE: &str = "tyh050828.gambler:last_ev_node";
 
 const BIT_DOUBLE_COIN: u32 = 1 << 0;
 const BIT_HOUSE_CUT: u32 = 1 << 1;
@@ -331,6 +332,7 @@ struct RuntimeState {
     last_observed_runes: Option<(u64, u32)>,
     total_earned_runes: u64,
     persisted_earned_runes: u64,
+    last_event_node: Option<String>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -388,6 +390,10 @@ fn grant_ember(id: &str) {
 }
 
 fn get_state_u64(key: &str) -> Option<u64> {
+    get_state_string(key)?.trim().parse::<u64>().ok()
+}
+
+fn get_state_string(key: &str) -> Option<String> {
     let api = api_ref()?;
     let ckey = CString::new(key).ok()?;
     let mut buf = [0u8; 64];
@@ -396,14 +402,22 @@ fn get_state_u64(key: &str) -> Option<u64> {
         return None;
     }
     let len = (rc as usize).min(buf.len() - 1);
-    std::str::from_utf8(&buf[..len]).ok()?.trim().parse::<u64>().ok()
+    std::str::from_utf8(&buf[..len]).ok().map(|s| s.trim().to_owned())
 }
 
 fn set_state_u64(key: &str, val: u64) {
+    set_state_string(key, &val.to_string());
+}
+
+fn set_state_string(key: &str, val: &str) {
     let Some(api) = api_ref() else { return };
-    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val.to_string())) {
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
         let _ = (api.set_custom_state)(k.as_ptr(), v.as_ptr());
     }
+}
+
+pub fn event_node_key(seed: u64, act: u8, node_id: u32) -> String {
+    format!("{seed}:{act}:{node_id}")
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -945,6 +959,7 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
             rt.last_observed_runes = None;
             rt.total_earned_runes = 0;
             rt.persisted_earned_runes = 0;
+            rt.last_event_node = None;
         }
         COIN_LETHAL_USED.store(false, Ordering::Release);
         PITY_STREAK.store(0, Ordering::Release);
@@ -988,6 +1003,20 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
         if let Some(ev_id) = read_cstr(ctx.custom_event_id)
             && ev_id == ID_EVENT_FATE_TABLE
         {
+            let ev_key = event_node_key(ctx.snapshot.seed, ctx.snapshot.act, ctx.snapshot.node_id);
+            let already_done = runtime_state()
+                .lock()
+                .ok()
+                .is_some_and(|rt| rt.last_event_node.as_deref() == Some(ev_key.as_str()))
+                || get_state_string(KEY_LAST_EVENT_NODE).as_deref() == Some(ev_key.as_str());
+            if already_done {
+                return;
+            }
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.last_event_node = Some(ev_key.clone());
+            }
+            set_state_string(KEY_LAST_EVENT_NODE, &ev_key);
+
             let is_gambler = if HAS_CLASS_RULES.load(Ordering::Acquire) {
                 active_custom_class_id().as_deref() == Some(ID_GAMBLER_CLASS)
             } else {
@@ -1042,6 +1071,26 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let seed = ctx.snapshot.seed;
+        let Ok(world) = (unsafe { WorldChrMan::instance_mut() }) else {
+            return;
+        };
+
+        // 先落盘全局问号事件房的卢恩变动（修复非赌徒职业触发「命运赌桌 +2,000 卢恩」后被提前 return 吞钱的问题）
+        if let Some(player) = world.main_player.as_mut()
+            && !player.chr_ins.chr_flags1c5.death_flag()
+            && player.chr_ins.modules.data.hp > 0
+        {
+            let ev_delta = PENDING_EVENT_RUNES_DELTA.swap(0, Ordering::AcqRel);
+            if ev_delta != 0 {
+                let data = unsafe { player.player_game_data.as_mut() };
+                if ev_delta > 0 {
+                    data.rune_count = data.rune_count.saturating_add(ev_delta as u32).min(999_999_999);
+                } else {
+                    data.rune_count = data.rune_count.saturating_sub(ev_delta.unsigned_abs());
+                }
+            }
+        }
+
         let (is_gambler, stats_done, kit_done, all_in_done, room_kind) = {
             let Ok(rt) = runtime_state().lock() else {
                 return;
@@ -1058,10 +1107,6 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 rt.all_in_wiped_seed == Some(seed) || get_state_u64(KEY_ALL_IN_WIPED) == Some(seed),
                 rt.last_room_kind,
             )
-        };
-
-        let Ok(world) = (unsafe { WorldChrMan::instance_mut() }) else {
-            return;
         };
 
         if HAS_CLASS_RULES.load(Ordering::Acquire) {
@@ -1348,7 +1393,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.1".as_ptr(),
+        version: c"1.1.2".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1530,11 +1575,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.1.1 Demo (v145 ClassRules + art + signature before_hp hook ready)");
+            emit_log("loaded v1.1.2 Demo (v145 ClassRules + art + signature before_hp hook + event fix)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.1 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.1.2 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1568,6 +1613,7 @@ mod tests {
             KEY_ALL_IN_WIPED,
             KEY_EARNED_SEED,
             KEY_EARNED_RUNES,
+            KEY_LAST_EVENT_NODE,
         ]
         .into_iter()
         .chain(ALL_EMBER_IDS)
@@ -1717,6 +1763,7 @@ mod tests {
 
         assert!(!should_settle_combat_runes(false));
         assert!(should_settle_combat_runes(true));
+        assert_eq!(event_node_key(12345, 2, 7), "12345:2:7");
     }
 
     #[test]
