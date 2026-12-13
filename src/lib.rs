@@ -4,6 +4,7 @@
 
 mod damage_hook;
 mod hud;
+mod starting_ash;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
@@ -69,6 +70,7 @@ const KEY_ALL_IN_WIPED: &str = "tyh050828.gambler:all_in_wiped";
 const KEY_EARNED_SEED: &str = "tyh050828.gambler:earned_seed";
 const KEY_EARNED_RUNES: &str = "tyh050828.gambler:earned_runes";
 const KEY_LAST_EVENT_NODE: &str = "tyh050828.gambler:last_ev_node";
+const KEY_ASH_SEED: &str = "tyh050828.gambler:ash_seed";
 
 const BIT_DOUBLE_COIN: u32 = 1 << 0;
 const BIT_HOUSE_CUT: u32 = 1 << 1;
@@ -333,6 +335,8 @@ struct RuntimeState {
     total_earned_runes: u64,
     persisted_earned_runes: u64,
     last_event_node: Option<String>,
+    ash_granted_seed: Option<u64>,
+    pending_ash_swap: Option<starting_ash::PendingAshSwap>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -960,6 +964,8 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
             rt.total_earned_runes = 0;
             rt.persisted_earned_runes = 0;
             rt.last_event_node = None;
+            rt.ash_granted_seed = None;
+            rt.pending_ash_swap = None;
         }
         COIN_LETHAL_USED.store(false, Ordering::Release);
         PITY_STREAK.store(0, Ordering::Release);
@@ -1091,7 +1097,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             }
         }
 
-        let (is_gambler, stats_done, kit_done, all_in_done, room_kind) = {
+        let (is_gambler, stats_done, kit_done, ash_done, all_in_done, room_kind) = {
             let Ok(rt) = runtime_state().lock() else {
                 return;
             };
@@ -1104,6 +1110,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 confirmed,
                 rt.stats_applied_seed == Some(seed) || get_state_u64(KEY_STATS_SEED) == Some(seed),
                 rt.kit_granted_seed == Some(seed) || get_state_u64(KEY_KIT_SEED) == Some(seed),
+                rt.ash_granted_seed == Some(seed) || get_state_u64(KEY_ASH_SEED) == Some(seed),
                 rt.all_in_wiped_seed == Some(seed) || get_state_u64(KEY_ALL_IN_WIPED) == Some(seed),
                 rt.last_room_kind,
             )
@@ -1211,6 +1218,57 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             set_state_u64(KEY_KIT_SEED, seed);
             if let Ok(mut rt) = runtime_state().lock() {
                 rt.kit_granted_seed = Some(seed);
+            }
+        }
+
+        // 补齐起手武器（庆典小镰刀）与盾牌（小圆盾）的原版随机战灰，并自动装入 R1/L1、清理白板旧件
+        let pending_swap = runtime_state()
+            .lock()
+            .ok()
+            .and_then(|mut rt| rt.pending_ash_swap.take());
+        if let Some(mut swap) = pending_swap {
+            if swap.seed == seed {
+                match starting_ash::step_pending_swap(data, &mut swap) {
+                    starting_ash::SwapProgress::Waiting => {
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.pending_ash_swap = Some(swap);
+                        }
+                    }
+                    starting_ash::SwapProgress::Completed { equipped, removed_old } => {
+                        emit_log(format!(
+                            "gambler starting ash ready seed={seed} wep_gem={} shd_gem={} equipped={equipped} removed_old={removed_old}",
+                            swap.wep_gem, swap.shield_gem
+                        ));
+                        if equipped {
+                            hud::push_toast("起手装备已附带随机战灰", [228, 198, 136]);
+                        } else {
+                            hud::push_toast("随机战灰装备已发入背包", [228, 198, 136]);
+                        }
+                    }
+                    starting_ash::SwapProgress::TimedOut => {
+                        emit_log(format!("gambler starting ash swap timed out seed={seed}"));
+                    }
+                }
+            }
+        } else if !ash_done
+            && ctx.snapshot.in_combat == 0
+            && (HAS_CLASS_RULES.load(Ordering::Acquire) || kit_done)
+            && let Some(swap) = starting_ash::try_begin_upgrade(
+                data,
+                seed,
+                GAMBLER_SICKLE_RAW,
+                GAMBLER_BUCKLER_RAW,
+                give_item,
+            )
+        {
+            set_state_u64(KEY_ASH_SEED, seed);
+            emit_log(format!(
+                "gambler starting ash rolled seed={seed} wep_gem={} shd_gem={}",
+                swap.wep_gem, swap.shield_gem
+            ));
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.ash_granted_seed = Some(seed);
+                rt.pending_ash_swap = Some(swap);
             }
         }
 
@@ -1393,7 +1451,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.2".as_ptr(),
+        version: c"1.1.3".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1575,11 +1633,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.1.2 Demo (v145 ClassRules + art + signature before_hp hook + event fix)");
+            emit_log("loaded v1.1.3 Demo (v145 ClassRules + starting random ash + signature before_hp hook)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.2 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.1.3 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1614,6 +1672,7 @@ mod tests {
             KEY_EARNED_SEED,
             KEY_EARNED_RUNES,
             KEY_LAST_EVENT_NODE,
+            KEY_ASH_SEED,
         ]
         .into_iter()
         .chain(ALL_EMBER_IDS)
@@ -1775,5 +1834,24 @@ mod tests {
         assert_eq!(double_coin_reduced_damage(1000, 49, 89), Some((500, 50)));
         assert_eq!(double_coin_reduced_damage(1000, 49, 90), Some((0, 100)));
         assert_eq!(double_coin_reduced_damage(1000, 49, 99), Some((0, 100)));
+    }
+
+    #[test]
+    fn starting_ash_pools_and_roll_are_valid() {
+        assert_eq!(starting_ash::WEAPON_ASH_POOL.len(), 108);
+        assert_eq!(starting_ash::SHIELD_ASH_POOL.len(), 11);
+        assert!(!starting_ash::WEAPON_ASH_POOL.contains(&30900));
+        assert!(!starting_ash::WEAPON_ASH_POOL.contains(&91169));
+        assert!(!starting_ash::SHIELD_ASH_POOL.contains(&30900));
+        assert!(!starting_ash::SHIELD_ASH_POOL.contains(&91169));
+
+        assert_eq!(starting_ash::roll_starting_ash(&[], 42, 1), None);
+        let w1 = starting_ash::roll_starting_ash(&starting_ash::WEAPON_ASH_POOL, 12345, 0x5745_5041_5348_0001).unwrap();
+        let w2 = starting_ash::roll_starting_ash(&starting_ash::WEAPON_ASH_POOL, 12345, 0x5745_5041_5348_0001).unwrap();
+        assert_eq!(w1, w2);
+        assert!(starting_ash::WEAPON_ASH_POOL.contains(&w1));
+
+        let s1 = starting_ash::roll_starting_ash(&starting_ash::SHIELD_ASH_POOL, 12345, 0x5348_4441_5348_0002).unwrap();
+        assert!(starting_ash::SHIELD_ASH_POOL.contains(&s1));
     }
 }
