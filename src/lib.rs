@@ -339,6 +339,46 @@ struct RuntimeState {
     pending_ash_swap: Option<starting_ash::PendingAshSwap>,
 }
 
+impl RuntimeState {
+    fn reset_for_new_run(&mut self) {
+        *self = Self::default();
+    }
+
+    fn handle_run_start(&mut self, seed: u64, act: u8, has_persisted_run_state: bool) -> bool {
+        let same_run = act > 1 || has_persisted_run_state;
+        if same_run {
+            let rebind = |slot: &mut Option<u64>| {
+                if slot.is_some() {
+                    *slot = Some(seed);
+                }
+            };
+            rebind(&mut self.active_seed);
+            rebind(&mut self.not_gambler_seed);
+            rebind(&mut self.stats_applied_seed);
+            rebind(&mut self.kit_granted_seed);
+            rebind(&mut self.ash_granted_seed);
+            rebind(&mut self.all_in_wiped_seed);
+            if let Some((_, prev_runes)) = self.last_observed_runes {
+                self.last_observed_runes = Some((seed, prev_runes));
+            }
+            self.last_room_kind = 0;
+            self.last_node_key = None;
+            true
+        } else {
+            self.reset_for_new_run();
+            false
+        }
+    }
+}
+
+fn is_run_flag_set(in_mem_seed: Option<u64>, seed: u64, persisted_flag: bool) -> bool {
+    in_mem_seed == Some(seed) || persisted_flag
+}
+
+fn is_initial_setup_done(in_mem_seed: Option<u64>, seed: u64, persisted_flag: bool, act: u8) -> bool {
+    in_mem_seed == Some(seed) || persisted_flag || act > 1
+}
+
 fn runtime_state() -> &'static Mutex<RuntimeState> {
     RUNTIME.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
@@ -391,6 +431,10 @@ fn grant_ember(id: &str) {
     if let Ok(c) = CString::new(id) {
         let _ = (api.grant_custom_ember)(c.as_ptr());
     }
+}
+
+fn has_state_flag(key: &str) -> bool {
+    get_state_string(key).is_some_and(|v| !v.is_empty())
 }
 
 fn get_state_u64(key: &str) -> Option<u64> {
@@ -896,6 +940,25 @@ fn disable_runtime_hooks() {
     hud::update(GamblerHudState::default());
 }
 
+fn reset_inactive_run_state() {
+    if let Ok(mut rt) = runtime_state().lock() {
+        rt.reset_for_new_run();
+    }
+    COIN_LETHAL_USED.store(false, Ordering::Release);
+    PITY_STREAK.store(0, Ordering::Release);
+    EARNED_RUNES.store(0, Ordering::Release);
+    LAST_ROLL_AT_MS.store(0, Ordering::Release);
+    LAST_BET_AT_MS.store(0, Ordering::Release);
+    LAST_LEDGER_HIT_MS.store(0, Ordering::Release);
+    LAST_ROLL_FACE.store(0, Ordering::Release);
+    LAST_ROLL_MULT_BPS.store(100, Ordering::Release);
+    PENDING_RUNES_ADD.store(0, Ordering::Relaxed);
+    PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
+    PENDING_EVENT_RUNES_DELTA.store(0, Ordering::Relaxed);
+    PENDING_PCT_CUT_BPS.store(0, Ordering::Relaxed);
+    disable_runtime_hooks();
+}
+
 fn read_ember_flags() -> u32 {
     let mut f = 0;
     if has_ember(ID_EMBER_DOUBLE_COIN) { f |= BIT_DOUBLE_COIN; }
@@ -952,37 +1015,31 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
         return;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Ok(mut rt) = runtime_state().lock() {
-            rt.active_seed = None;
-            rt.not_gambler_seed = None;
-            rt.stats_applied_seed = None;
-            rt.kit_granted_seed = None;
-            rt.all_in_wiped_seed = None;
-            rt.last_room_kind = 0;
-            rt.last_node_key = None;
-            rt.last_observed_runes = None;
-            rt.total_earned_runes = 0;
-            rt.persisted_earned_runes = 0;
-            rt.last_event_node = None;
-            rt.ash_granted_seed = None;
-            rt.pending_ash_swap = None;
-        }
+        let has_persisted = has_state_flag(KEY_GAMBLER_SEED) || has_state_flag(KEY_STATS_SEED);
+        let same_run = runtime_state()
+            .lock()
+            .map(|mut rt| rt.handle_run_start(ctx.snapshot.seed, ctx.snapshot.act, has_persisted))
+            .unwrap_or(false);
+
         COIN_LETHAL_USED.store(false, Ordering::Release);
         PITY_STREAK.store(0, Ordering::Release);
-        EARNED_RUNES.store(0, Ordering::Release);
         IN_COMBAT.store(false, Ordering::Release);
-        LAST_ROLL_AT_MS.store(0, Ordering::Release);
-        LAST_BET_AT_MS.store(0, Ordering::Release);
-        LAST_LEDGER_HIT_MS.store(0, Ordering::Release);
         R2_HOLD_SINCE_MS.store(0, Ordering::Release);
-        LAST_ROLL_FACE.store(0, Ordering::Release);
-        LAST_ROLL_MULT_BPS.store(100, Ordering::Release);
-        PENDING_RUNES_ADD.store(0, Ordering::Relaxed);
-        PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
-        PENDING_EVENT_RUNES_DELTA.store(0, Ordering::Relaxed);
-        PENDING_PCT_CUT_BPS.store(0, Ordering::Relaxed);
-        if let Ok(mut q) = pending_stakes().try_lock() {
-            q.clear();
+
+        if !same_run {
+            EARNED_RUNES.store(0, Ordering::Release);
+            LAST_ROLL_AT_MS.store(0, Ordering::Release);
+            LAST_BET_AT_MS.store(0, Ordering::Release);
+            LAST_LEDGER_HIT_MS.store(0, Ordering::Release);
+            LAST_ROLL_FACE.store(0, Ordering::Release);
+            LAST_ROLL_MULT_BPS.store(100, Ordering::Release);
+            PENDING_RUNES_ADD.store(0, Ordering::Relaxed);
+            PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
+            PENDING_EVENT_RUNES_DELTA.store(0, Ordering::Relaxed);
+            PENDING_PCT_CUT_BPS.store(0, Ordering::Relaxed);
+            if let Ok(mut q) = pending_stakes().try_lock() {
+                q.clear();
+            }
         }
 
         if ctx.snapshot.base_class_index != BASE_CLASS_VAGABOND {
@@ -1030,7 +1087,7 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
                     .lock()
                     .ok()
                     .is_some_and(|rt| rt.active_seed == Some(ctx.snapshot.seed))
-                    || get_state_u64(KEY_GAMBLER_SEED) == Some(ctx.snapshot.seed)
+                    || has_state_flag(KEY_GAMBLER_SEED)
             };
             if !is_gambler {
                 // 其他职业遇到命运赌桌也可小赌一把：+2,000 卢恩或抽取一枚可用余烬
@@ -1071,12 +1128,13 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
     UPTIME_MS.store(ctx.uptime_ms, Ordering::Relaxed);
 
     if ctx.snapshot.active == 0 {
-        disable_runtime_hooks();
+        reset_inactive_run_state();
         return;
     }
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let seed = ctx.snapshot.seed;
+        let act = ctx.snapshot.act;
         let Ok(world) = (unsafe { WorldChrMan::instance_mut() }) else {
             return;
         };
@@ -1098,20 +1156,44 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         }
 
         let (is_gambler, stats_done, kit_done, ash_done, all_in_done, room_kind) = {
-            let Ok(rt) = runtime_state().lock() else {
+            let Ok(mut rt) = runtime_state().lock() else {
                 return;
             };
             if rt.not_gambler_seed == Some(seed) {
                 return;
             }
             let confirmed =
-                rt.active_seed == Some(seed) || get_state_u64(KEY_GAMBLER_SEED) == Some(seed);
+                is_run_flag_set(rt.active_seed, seed, has_state_flag(KEY_GAMBLER_SEED));
+            let stats_done =
+                is_initial_setup_done(rt.stats_applied_seed, seed, has_state_flag(KEY_STATS_SEED), act);
+            let kit_done =
+                is_initial_setup_done(rt.kit_granted_seed, seed, has_state_flag(KEY_KIT_SEED), act);
+            let ash_done =
+                is_initial_setup_done(rt.ash_granted_seed, seed, has_state_flag(KEY_ASH_SEED), act);
+            let all_in_done =
+                is_run_flag_set(rt.all_in_wiped_seed, seed, has_state_flag(KEY_ALL_IN_WIPED));
+
+            if confirmed {
+                rt.active_seed = Some(seed);
+            }
+            if stats_done {
+                rt.stats_applied_seed = Some(seed);
+            }
+            if kit_done {
+                rt.kit_granted_seed = Some(seed);
+            }
+            if ash_done {
+                rt.ash_granted_seed = Some(seed);
+            }
+            if all_in_done {
+                rt.all_in_wiped_seed = Some(seed);
+            }
             (
                 confirmed,
-                rt.stats_applied_seed == Some(seed) || get_state_u64(KEY_STATS_SEED) == Some(seed),
-                rt.kit_granted_seed == Some(seed) || get_state_u64(KEY_KIT_SEED) == Some(seed),
-                rt.ash_granted_seed == Some(seed) || get_state_u64(KEY_ASH_SEED) == Some(seed),
-                rt.all_in_wiped_seed == Some(seed) || get_state_u64(KEY_ALL_IN_WIPED) == Some(seed),
+                stats_done,
+                kit_done,
+                ash_done,
+                all_in_done,
                 rt.last_room_kind,
             )
         };
@@ -1124,10 +1206,12 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                         if let Ok(mut rt) = runtime_state().lock() {
                             rt.active_seed = Some(seed);
                         }
-                        show_notice(
-                            "【赌徒已就位】命运骰子 & 筹码赌局激活（全属性 12 · 开局 +500 卢恩保底）",
-                            4500,
-                        );
+                        if act == 1 {
+                            show_notice(
+                                "【赌徒已就位】命运骰子 & 筹码赌局激活（全属性 12 · 开局 +500 卢恩保底）",
+                                4500,
+                            );
+                        }
                         emit_log(format!("gambler v145 run confirmed seed={seed}"));
                     }
                     Some(_) => {
@@ -1161,10 +1245,12 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 if let Ok(mut rt) = runtime_state().lock() {
                     rt.active_seed = Some(seed);
                 }
-                show_notice(
-                    "【赌徒已就位】命运骰子 & 筹码赌局激活（全属性 12 · 开局 +500 卢恩保底）",
-                    4500,
-                );
+                if act == 1 {
+                    show_notice(
+                        "【赌徒已就位】命运骰子 & 筹码赌局激活（全属性 12 · 开局 +500 卢恩保底）",
+                        4500,
+                    );
+                }
                 emit_log(format!("gambler run detected seed={seed}"));
             } else {
                 // 等待开局发装完成前的最初几帧，若进入战斗仍非赌徒才放行
@@ -1341,11 +1427,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                     }
                 }
                 _ => {
-                    let restored = if get_state_u64(KEY_EARNED_SEED) == Some(seed) {
-                        get_state_u64(KEY_EARNED_RUNES).unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let restored = get_state_u64(KEY_EARNED_RUNES).unwrap_or(0);
                     rt.total_earned_runes = restored;
                     rt.persisted_earned_runes = restored;
                     rt.last_observed_runes = Some((seed, data.rune_count));
@@ -1451,7 +1533,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.3".as_ptr(),
+        version: c"1.1.4".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1633,11 +1715,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.1.3 Demo (v145 ClassRules + starting random ash + signature before_hp hook)");
+            emit_log("loaded v1.1.4 Demo (v145 ClassRules + starting random ash + signature before_hp hook)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.3 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.1.4 Demo in safe fallback mode: {e}"));
         }
     }
 
@@ -1853,5 +1935,63 @@ mod tests {
 
         let s1 = starting_ash::roll_starting_ash(&starting_ash::SHIELD_ASH_POOL, 12345, 0x5348_4441_5348_0002).unwrap();
         assert!(starting_ash::SHIELD_ASH_POOL.contains(&s1));
+    }
+
+    #[test]
+    fn cross_act_transition_preserves_stats_all_in_and_earned_runes() {
+        assert!(!is_initial_setup_done(None, 100, false, 1));
+        assert!(is_initial_setup_done(None, 200, true, 1));
+        assert!(is_initial_setup_done(None, 200, false, 2));
+        assert!(is_initial_setup_done(None, 200, true, 2));
+
+        assert!(!is_run_flag_set(None, 100, false));
+        assert!(is_run_flag_set(Some(100), 100, false));
+        assert!(is_run_flag_set(None, 200, true));
+
+        // 1) Act 1 -> Act 2: seed 变化但为同一局，保留开局属性/装备/战灰/孤注一掷标记与黄金账簿累计收益
+        let mut rt = RuntimeState {
+            active_seed: Some(111),
+            not_gambler_seed: None,
+            stats_applied_seed: Some(111),
+            kit_granted_seed: Some(111),
+            all_in_wiped_seed: Some(111),
+            last_room_kind: 3,
+            last_node_key: Some((111, 1, 15)),
+            last_observed_runes: Some((111, 12_345)),
+            total_earned_runes: 55_000,
+            persisted_earned_runes: 55_000,
+            last_event_node: Some("111:1:4".into()),
+            ash_granted_seed: Some(111),
+            pending_ash_swap: None,
+        };
+        assert!(rt.handle_run_start(222, 2, true));
+        assert_eq!(rt.active_seed, Some(222));
+        assert_eq!(rt.stats_applied_seed, Some(222));
+        assert_eq!(rt.kit_granted_seed, Some(222));
+        assert_eq!(rt.ash_granted_seed, Some(222));
+        assert_eq!(rt.all_in_wiped_seed, Some(222));
+        assert_eq!(rt.last_observed_runes, Some((222, 12_345)));
+        assert_eq!(rt.total_earned_runes, 55_000);
+        assert_eq!(rt.persisted_earned_runes, 55_000);
+        assert_eq!(rt.last_room_kind, 0);
+        assert_eq!(rt.last_node_key, None);
+        assert_eq!(rt.last_event_node.as_deref(), Some("111:1:4"));
+
+        // 2) Act 1 联机对齐种子：custom_state 已有持久化标记时也视为同一局
+        assert!(rt.handle_run_start(333, 1, true));
+        assert_eq!(rt.active_seed, Some(333));
+        assert_eq!(rt.stats_applied_seed, Some(333));
+
+        // 3) 全新开局（Act 1 且无持久化状态）：彻底重置
+        assert!(!rt.handle_run_start(444, 1, false));
+        assert_eq!(rt.active_seed, None);
+        assert_eq!(rt.stats_applied_seed, None);
+        assert_eq!(rt.kit_granted_seed, None);
+        assert_eq!(rt.ash_granted_seed, None);
+        assert_eq!(rt.all_in_wiped_seed, None);
+        assert_eq!(rt.last_observed_runes, None);
+        assert_eq!(rt.total_earned_runes, 0);
+        assert_eq!(rt.persisted_earned_runes, 0);
+        assert_eq!(rt.last_event_node, None);
     }
 }
