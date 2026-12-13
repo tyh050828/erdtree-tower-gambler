@@ -56,6 +56,8 @@ const TOAST_TTL_MS: u128 = 1600;
 pub(crate) struct GamblerHudState {
     pub visible: bool,
     pub chip_pct: u32,
+    pub golden_ledger: bool,
+    pub ledger_pct: u32,
     pub double_coin: bool,
     pub coin_used: bool,
     pub all_in: bool,
@@ -321,6 +323,9 @@ impl Renderer {
         let fmt_toast = self.make_format(15.5 * s, DWRITE_FONT_WEIGHT_BOLD, true)?;
 
         let mut status = format!("赌徒 · 筹码 +{}%", snap.chip_pct);
+        if snap.golden_ledger {
+            status.push_str(&format!("  ·  账簿 +{}%", snap.ledger_pct));
+        }
         if snap.hook_active && snap.last_face > 0 {
             let mult = f32::from(snap.last_mult_bps as u16) / 100.0;
             status.push_str(&format!("  ·  上击 {}点 (×{mult:.2})", snap.last_face));
@@ -602,7 +607,7 @@ fn run_loop() {
 
         let client_h = client_rect.bottom;
         let s = (client_h as f32 / 1080.0).clamp(0.65, 1.8);
-        let width = (460.0 * s).round() as i32;
+        let width = (540.0 * s).round() as i32;
         let mut origin = POINT { x: 0, y: 0 };
         unsafe {
             let _ = ClientToScreen(game_hwnd, &mut origin);
