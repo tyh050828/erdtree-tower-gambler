@@ -4,6 +4,7 @@
 
 mod damage_hook;
 mod hud;
+mod patches_talk_hook;
 mod starting_ash;
 
 use std::collections::HashMap;
@@ -70,6 +71,7 @@ const KEY_ALL_IN_WIPED: &str = "tyh050828.gambler:all_in_wiped";
 const KEY_EARNED_SEED: &str = "tyh050828.gambler:earned_seed";
 const KEY_EARNED_RUNES: &str = "tyh050828.gambler:earned_runes";
 const KEY_LAST_EVENT_NODE: &str = "tyh050828.gambler:last_ev_node";
+const KEY_PATCHES_FATE_NODE: &str = "tyh050828.gambler:patches_node";
 const KEY_ASH_SEED: &str = "tyh050828.gambler:ash_seed";
 
 const BIT_DOUBLE_COIN: u32 = 1 << 0;
@@ -335,6 +337,7 @@ struct RuntimeState {
     total_earned_runes: u64,
     persisted_earned_runes: u64,
     last_event_node: Option<String>,
+    last_patches_fate_node: Option<String>,
     ash_granted_seed: Option<u64>,
     pending_ash_swap: Option<starting_ash::PendingAshSwap>,
 }
@@ -937,6 +940,7 @@ fn disable_runtime_hooks() {
         q.clear();
     }
     damage_hook::set_filter(None);
+    patches_talk_hook::set_fate_table_ready(false);
     hud::update(GamblerHudState::default());
 }
 
@@ -944,6 +948,7 @@ fn reset_inactive_run_state() {
     if let Ok(mut rt) = runtime_state().lock() {
         rt.reset_for_new_run();
     }
+    patches_talk_hook::clear_pending_fate_table();
     COIN_LETHAL_USED.store(false, Ordering::Release);
     PITY_STREAK.store(0, Ordering::Release);
     EARNED_RUNES.store(0, Ordering::Release);
@@ -1048,6 +1053,48 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
     }));
 }
 
+fn ember_display_name(id: &str) -> &'static str {
+    match id {
+        ID_EMBER_DOUBLE_COIN => "双面硬币",
+        ID_EMBER_HOUSE_CUT => "庄家抽水",
+        ID_EMBER_LOADED_DICE => "出千",
+        ID_EMBER_ALL_IN => "孤注一掷",
+        ID_EMBER_SHARP_EDGES => "削尖骰角",
+        ID_EMBER_HIGH_ROLLER => "贪婪庄家",
+        ID_EMBER_GOLDEN_LEDGER => "黄金账簿",
+        _ => "赌徒专属余烬",
+    }
+}
+
+fn execute_gambler_fate_table() {
+    if (next_rand() % 100) < 50 {
+        PENDING_EVENT_RUNES_DELTA.fetch_add(6_000, Ordering::Relaxed);
+        hud::push_toast("命运赌桌：大吉 +6,000 卢恩", [245, 204, 110]);
+        show_notice("【命运赌桌】鸿运当头！直接赢走 +6,000 卢恩筹码", 4500);
+    } else {
+        let unowned: Vec<&str> = ALL_EMBER_IDS
+            .iter()
+            .copied()
+            .filter(|id| !has_ember(id))
+            .collect();
+        if unowned.is_empty() {
+            PENDING_EVENT_RUNES_DELTA.fetch_add(3_000, Ordering::Relaxed);
+            hud::push_toast("命运赌桌：余烬已满 +3,000 卢恩", [245, 204, 110]);
+            show_notice("【命运赌桌】赌徒余烬已集齐，庄家折现 +3,000 卢恩", 4500);
+        } else {
+            PENDING_PCT_CUT_BPS.store(25, Ordering::Release);
+            let pick = unowned[(next_rand() as usize) % unowned.len()];
+            let name = ember_display_name(pick);
+            grant_ember(pick);
+            hud::push_toast(format!("命运赌桌：换得「{name}」"), [220, 168, 240]);
+            show_notice(
+                &format!("【命运赌桌】押上 25% 持有卢恩，换得赌徒专属余烬「{name}」！"),
+                4500,
+            );
+        }
+    }
+}
+
 extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
         return;
@@ -1095,28 +1142,7 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
                 show_notice("【命运赌桌】庄家赠予见面筹码 +2,000 卢恩", 4000);
                 return;
             }
-            if (next_rand() % 100) < 50 {
-                PENDING_EVENT_RUNES_DELTA.fetch_add(6_000, Ordering::Relaxed);
-                hud::push_toast("命运赌桌：大吉 +6,000 卢恩", [245, 204, 110]);
-                show_notice("【命运赌桌】鸿运当头！直接赢走 +6,000 卢恩筹码", 4500);
-            } else {
-                let unowned: Vec<&str> = ALL_EMBER_IDS
-                    .iter()
-                    .copied()
-                    .filter(|id| !has_ember(id))
-                    .collect();
-                if unowned.is_empty() {
-                    PENDING_EVENT_RUNES_DELTA.fetch_add(3_000, Ordering::Relaxed);
-                    hud::push_toast("命运赌桌：余烬已满 +3,000 卢恩", [245, 204, 110]);
-                    show_notice("【命运赌桌】赌徒余烬已集齐，庄家折现 +3,000 卢恩", 4500);
-                } else {
-                    PENDING_PCT_CUT_BPS.store(25, Ordering::Release);
-                    let pick = unowned[(next_rand() as usize) % unowned.len()];
-                    grant_ember(pick);
-                    hud::push_toast("命运赌桌：以筹码换取赌徒余烬！", [220, 168, 240]);
-                    show_notice("【命运赌桌】押上 25% 持有卢恩，换得一枚赌徒专属余烬！", 4500);
-                }
-            }
+            execute_gambler_fate_table();
         }
     }));
 }
@@ -1378,6 +1404,34 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             }
         }
 
+        // 帕琪（骰子赌徒）处专属第 3 按钮「命运赌桌」：每个问号事件节点限用一次
+        if ctx.snapshot.node_id != u32::MAX && ctx.snapshot.in_combat == 0 {
+            let patches_key = event_node_key(seed, act, ctx.snapshot.node_id);
+            let mut patches_used = runtime_state()
+                .lock()
+                .ok()
+                .is_some_and(|rt| rt.last_patches_fate_node.as_deref() == Some(patches_key.as_str()));
+            if !patches_used
+                && get_state_string(KEY_PATCHES_FATE_NODE).as_deref() == Some(patches_key.as_str())
+            {
+                if let Ok(mut rt) = runtime_state().lock() {
+                    rt.last_patches_fate_node = Some(patches_key.clone());
+                }
+                patches_used = true;
+            }
+            if !patches_used && patches_talk_hook::take_pending_fate_table() {
+                if let Ok(mut rt) = runtime_state().lock() {
+                    rt.last_patches_fate_node = Some(patches_key.clone());
+                }
+                set_state_string(KEY_PATCHES_FATE_NODE, &patches_key);
+                execute_gambler_fate_table();
+                patches_used = true;
+            }
+            patches_talk_hook::set_fate_table_ready(!patches_used);
+        } else {
+            patches_talk_hook::set_fate_table_ready(false);
+        }
+
         // 主线程安全落盘卢恩、赌局奖惩与精力增量
         let pct_cut = PENDING_PCT_CUT_BPS.swap(0, Ordering::AcqRel);
         if pct_cut > 0 {
@@ -1533,7 +1587,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.4".as_ptr(),
+        version: c"1.1.5".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1698,6 +1752,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         min_act: 1,
     };
     let _ = (api_ref.register_event)(handle, &event);
+    let _ = (api_ref.register_fmg_text)(patches_talk_hook::FATE_TABLE_OPTION_FMG, c"命运赌桌".as_ptr());
 
     let hooks = TowerHooksV1 {
         on_tick: Some(hook_on_tick),
@@ -1712,14 +1767,24 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         return rc;
     }
 
+    let talk_hook_msg = match unsafe { patches_talk_hook::install() } {
+        Ok(()) => "patches talk hook ok",
+        Err(e) => {
+            emit_log(format!("patches talk hook skipped: {e}"));
+            "patches talk hook skipped"
+        }
+    };
+
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("loaded v1.1.4 Demo (v145 ClassRules + starting random ash + signature before_hp hook)");
+            emit_log(format!(
+                "loaded v1.1.5 Demo (v145 ClassRules + starting random ash + signature before_hp hook + {talk_hook_msg})"
+            ));
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.4 Demo in safe fallback mode: {e}"));
+            emit_log(format!("loaded v1.1.5 Demo in safe fallback mode ({talk_hook_msg}): {e}"));
         }
     }
 
@@ -1754,6 +1819,7 @@ mod tests {
             KEY_EARNED_SEED,
             KEY_EARNED_RUNES,
             KEY_LAST_EVENT_NODE,
+            KEY_PATCHES_FATE_NODE,
             KEY_ASH_SEED,
         ]
         .into_iter()
@@ -1961,6 +2027,7 @@ mod tests {
             total_earned_runes: 55_000,
             persisted_earned_runes: 55_000,
             last_event_node: Some("111:1:4".into()),
+            last_patches_fate_node: Some("111:1:6".into()),
             ash_granted_seed: Some(111),
             pending_ash_swap: None,
         };
@@ -1976,6 +2043,7 @@ mod tests {
         assert_eq!(rt.last_room_kind, 0);
         assert_eq!(rt.last_node_key, None);
         assert_eq!(rt.last_event_node.as_deref(), Some("111:1:4"));
+        assert_eq!(rt.last_patches_fate_node.as_deref(), Some("111:1:6"));
 
         // 2) Act 1 联机对齐种子：custom_state 已有持久化标记时也视为同一局
         assert!(rt.handle_run_start(333, 1, true));
@@ -1993,5 +2061,6 @@ mod tests {
         assert_eq!(rt.total_earned_runes, 0);
         assert_eq!(rt.persisted_earned_runes, 0);
         assert_eq!(rt.last_event_node, None);
+        assert_eq!(rt.last_patches_fate_node, None);
     }
 }
