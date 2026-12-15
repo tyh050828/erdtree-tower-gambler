@@ -7,6 +7,7 @@
 )
 
 $ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $dllName = 'erdtree_tower_preview_v145.dll'
 $releaseUrl = 'https://github.com/tyh050828/erdtree-tower-gambler/releases/download/full-patch-2.6.0-v145/ErdtreeTower-2.6.0-v145-Gambler-FullPatch.zip'
 
@@ -17,12 +18,56 @@ function Test-ModDir([string]$dir) {
     return (Test-Path -LiteralPath (Join-Path $dir $dllName) -PathType Leaf)
 }
 
+function Find-ModDir([string]$seedDir) {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(
+        $seedDir,
+        (Split-Path -Parent $seedDir),
+        (Split-Path -Parent (Split-Path -Parent $seedDir))
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            [void]$candidates.Add($p)
+        }
+    }
+
+    $steamRoots = New-Object System.Collections.Generic.List[string]
+    $regSteam = (Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'SteamPath' -ErrorAction SilentlyContinue).SteamPath
+    if (-not [string]::IsNullOrWhiteSpace($regSteam)) {
+        [void]$steamRoots.Add(($regSteam -replace '/', '\'))
+    }
+    foreach ($drv in (Get-PSDrive -PSProvider FileSystem | Select-Object -ExpandProperty Root)) {
+        foreach ($sub in @('Steam', 'SteamLibrary', 'Program Files (x86)\Steam', 'Program Files\Steam', 'Games\Steam', 'Game\steam')) {
+            [void]$steamRoots.Add((Join-Path $drv $sub))
+        }
+    }
+
+    foreach ($sr in ($steamRoots | Select-Object -Unique)) {
+        $modBase = Join-Path $sr 'steamapps\common\ELDEN RING\MOD'
+        if (Test-Path -LiteralPath $modBase -PathType Container) {
+            foreach ($dir in (Get-ChildItem -LiteralPath $modBase -Directory -ErrorAction SilentlyContinue)) {
+                [void]$candidates.Add($dir.FullName)
+            }
+        }
+    }
+
+    foreach ($c in ($candidates | Select-Object -Unique)) {
+        if (Test-ModDir $c) {
+            return $c
+        }
+    }
+    return ''
+}
+
 if (Get-Process -Name 'eldenring' -ErrorAction SilentlyContinue) {
     Write-Host '[错误] 检测到 eldenring.exe 正在运行，请先完全关闭游戏再执行安装或卸载！' -ForegroundColor Red
     exit 1
 }
 
 if ($Mode -eq 'install') {
+    if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+        $TargetDir = Find-ModDir $repoRoot
+    }
+
     $tempRoot = Join-Path $env:TEMP ('erdtree-gambler-fullpatch-' + [Guid]::NewGuid().ToString('N'))
     $zipFile = Join-Path $tempRoot 'ErdtreeTower-2.6.0-v145-Gambler-FullPatch.zip'
     $extractDir = Join-Path $tempRoot 'extracted'
@@ -66,21 +111,8 @@ if ($Mode -eq 'install') {
         }
     }
 } else {
-    $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
     if ([string]::IsNullOrWhiteSpace($TargetDir)) {
-        $candidates = @(
-            $repoRoot,
-            (Split-Path -Parent $repoRoot),
-            'D:\APP\Game\steam\steamapps\common\ELDEN RING\MOD\黄金树爬塔',
-            'D:\APP\Game\steam\steamapps\common\ELDEN RING\MOD\ErdtreeTower-v145',
-            'D:\APP\Game\steam\steamapps\common\ELDEN RING\MOD\ErdtreeTower-2.6.0'
-        )
-        foreach ($c in $candidates) {
-            if (Test-ModDir $c) {
-                $TargetDir = $c
-                break
-            }
-        }
+        $TargetDir = Find-ModDir $repoRoot
     }
 
     while (-not (Test-ModDir $TargetDir)) {
