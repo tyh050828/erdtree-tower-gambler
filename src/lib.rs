@@ -3,6 +3,7 @@
 //! 兼容黄金树爬塔 2.6.0+ 与艾尔登法环本体 2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0（零硬编码 RVA，特征码扫描叠加挂钩）。
 
 mod damage_hook;
+mod debug_panel;
 mod hud;
 mod patches_talk_hook;
 mod starting_ash;
@@ -276,7 +277,9 @@ pub struct TowerPluginApiV1 {
 static HOST_API: AtomicUsize = AtomicUsize::new(0);
 static MOD_HANDLE: AtomicI32 = AtomicI32::new(-1);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static TALK_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAS_CLASS_RULES: AtomicBool = AtomicBool::new(false);
+static DEBUG_FORCED_FACE: AtomicU8 = AtomicU8::new(0);
 
 fn active_custom_class_id() -> Option<String> {
     if !HAS_CLASS_RULES.load(Ordering::Acquire) {
@@ -824,16 +827,25 @@ fn gambler_damage_filter(
         let settle_runes = should_settle_combat_runes(in_combat);
         let cfg = DiceConfig::from_flags(flags, held_runes, earned_runes, in_boss);
         let now = UPTIME_MS.load(Ordering::Acquire).max(1);
+        let debug_face = DEBUG_FORCED_FACE.load(Ordering::Acquire);
+        let forced_debug = (1..=6).contains(&debug_face);
         let forced_jackpot = cfg.loaded_dice && now <= CRIT_OR_CHARGE_UNTIL_MS.load(Ordering::Acquire);
         let last_at = LAST_ROLL_AT_MS.load(Ordering::Acquire);
-        let (face, mult_bps) = if !forced_jackpot && now.saturating_sub(last_at) < DEBOUNCE_MS {
+        let (face, mult_bps) = if !forced_debug && !forced_jackpot && now.saturating_sub(last_at) < DEBOUNCE_MS {
             (
                 LAST_ROLL_FACE.load(Ordering::Acquire).max(1),
                 LAST_ROLL_MULT_BPS.load(Ordering::Acquire),
             )
         } else {
             let streak = PITY_STREAK.load(Ordering::Acquire);
-            let (face, next_streak) = roll_dice_face(next_rand(), streak, cfg, forced_jackpot);
+            let (face, next_streak) = if forced_debug {
+                (
+                    debug_face,
+                    if debug_face == 6 { 0 } else { streak.saturating_add(1) },
+                )
+            } else {
+                roll_dice_face(next_rand(), streak, cfg, forced_jackpot)
+            };
             PITY_STREAK.store(next_streak, Ordering::Release);
             let mult_bps = dice_multiplier_bps(face, cfg);
             LAST_ROLL_AT_MS.store(now, Ordering::Release);
@@ -942,13 +954,16 @@ fn disable_runtime_hooks() {
     damage_hook::set_filter(None);
     patches_talk_hook::set_fate_table_ready(false);
     hud::update(GamblerHudState::default());
+    debug_panel::update(debug_panel::DebugPanelSnapshot::default());
 }
 
 fn reset_inactive_run_state() {
     if let Ok(mut rt) = runtime_state().lock() {
         rt.reset_for_new_run();
     }
+    DEBUG_FORCED_FACE.store(0, Ordering::Release);
     patches_talk_hook::clear_pending_fate_table();
+    let _ = debug_panel::take_commands();
     COIN_LETHAL_USED.store(false, Ordering::Release);
     PITY_STREAK.store(0, Ordering::Release);
     EARNED_RUNES.store(0, Ordering::Release);
@@ -1405,9 +1420,10 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         }
 
         // 帕琪（骰子赌徒）处专属第 3 按钮「命运赌桌」：每个问号事件节点限用一次
+        let mut patches_used = true;
         if ctx.snapshot.node_id != u32::MAX && ctx.snapshot.in_combat == 0 {
             let patches_key = event_node_key(seed, act, ctx.snapshot.node_id);
-            let mut patches_used = runtime_state()
+            patches_used = runtime_state()
                 .lock()
                 .ok()
                 .is_some_and(|rt| rt.last_patches_fate_node.as_deref() == Some(patches_key.as_str()));
@@ -1430,6 +1446,85 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             patches_talk_hook::set_fate_table_ready(!patches_used);
         } else {
             patches_talk_hook::set_fate_table_ready(false);
+        }
+
+        // 调试伴生台指令（仅在调试模式呼出浮窗点击后产生）
+        let mut debug_earned_override: Option<u64> = None;
+        for cmd in debug_panel::take_commands() {
+            match cmd {
+                debug_panel::DebugCommand::SetForcedFace(face) => {
+                    DEBUG_FORCED_FACE.store(if (1..=6).contains(&face) { face } else { 0 }, Ordering::Release);
+                    hud::push_toast(
+                        if (1..=6).contains(&face) {
+                            format!("调试：锁定骰面 {face} 点")
+                        } else {
+                            "调试：恢复随机骰面".to_owned()
+                        },
+                        [245, 204, 110],
+                    );
+                }
+                debug_panel::DebugCommand::GrantEmber(id) => {
+                    grant_ember(id);
+                    hud::push_toast(format!("调试：发放「{}」", ember_display_name(id)), [220, 168, 240]);
+                }
+                debug_panel::DebugCommand::GrantAllEmbers => {
+                    for id in ALL_EMBER_IDS {
+                        grant_ember(id);
+                    }
+                    hud::push_toast("调试：已发放全部 7 枚赌徒余烬", [220, 168, 240]);
+                }
+                debug_panel::DebugCommand::TriggerFateTable => {
+                    execute_gambler_fate_table();
+                }
+                debug_panel::DebugCommand::ResetPatchesFateNode => {
+                    if let Ok(mut rt) = runtime_state().lock() {
+                        rt.last_patches_fate_node = None;
+                    }
+                    set_state_string(KEY_PATCHES_FATE_NODE, "");
+                    patches_used = false;
+                    if ctx.snapshot.node_id != u32::MAX && ctx.snapshot.in_combat == 0 {
+                        patches_talk_hook::set_fate_table_ready(true);
+                    }
+                    hud::push_toast("调试：已重置本节点帕琪赌桌", [152, 214, 162]);
+                }
+                debug_panel::DebugCommand::SetEarnedRunes(val) => {
+                    debug_earned_override = Some(val);
+                    hud::push_toast(format!("调试：黄金账簿累计设为 {val}"), [245, 204, 110]);
+                }
+                debug_panel::DebugCommand::AddEarnedRunes(delta) => {
+                    let cur = debug_earned_override.unwrap_or_else(|| {
+                        runtime_state()
+                            .lock()
+                            .map(|rt| rt.total_earned_runes)
+                            .unwrap_or(0)
+                    });
+                    let next_val = cur.saturating_add(delta);
+                    debug_earned_override = Some(next_val);
+                    hud::push_toast(format!("调试：黄金账簿 +{delta}（{next_val}）"), [245, 204, 110]);
+                }
+                debug_panel::DebugCommand::AddRunes(amount) => {
+                    data.rune_count = data.rune_count.saturating_add(amount).min(999_999_999);
+                    hud::push_toast(format!("调试：卢恩 +{amount}"), [245, 204, 110]);
+                }
+                debug_panel::DebugCommand::ClearRunes => {
+                    data.rune_count = 0;
+                    hud::push_toast("调试：卢恩已清零", [235, 92, 78]);
+                }
+                debug_panel::DebugCommand::ResetPityAndCoin => {
+                    PITY_STREAK.store(0, Ordering::Release);
+                    COIN_LETHAL_USED.store(false, Ordering::Release);
+                    hud::push_toast("调试：保底计数与硬币免死已重置", [152, 214, 162]);
+                }
+            }
+        }
+        if let Some(earned_val) = debug_earned_override {
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.total_earned_runes = earned_val;
+                rt.persisted_earned_runes = earned_val;
+                rt.last_observed_runes = Some((seed, data.rune_count));
+            }
+            set_state_u64(KEY_EARNED_SEED, seed);
+            set_state_u64(KEY_EARNED_RUNES, earned_val);
         }
 
         // 主线程安全落盘卢恩、赌局奖惩与精力增量
@@ -1567,6 +1662,24 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             last_mult_bps: LAST_ROLL_MULT_BPS.load(Ordering::Relaxed),
             hook_active: hook_ok,
         });
+
+        debug_panel::update(debug_panel::DebugPanelSnapshot {
+            run_active: true,
+            is_gambler: true,
+            in_combat: ctx.snapshot.in_combat != 0,
+            held_runes: data.rune_count,
+            chip_pct: chip_bonus_percent(data.rune_count),
+            earned_runes: total_earned,
+            ledger_pct: golden_ledger_bonus_percent(total_earned),
+            ember_flags: flags,
+            last_face: LAST_ROLL_FACE.load(Ordering::Relaxed),
+            last_mult_bps: LAST_ROLL_MULT_BPS.load(Ordering::Relaxed),
+            pity_streak: PITY_STREAK.load(Ordering::Relaxed),
+            coin_used: COIN_LETHAL_USED.load(Ordering::Relaxed),
+            forced_face: DEBUG_FORCED_FACE.load(Ordering::Relaxed),
+            patches_hook_ok: TALK_HOOK_INSTALLED.load(Ordering::Relaxed),
+            patches_used,
+        });
     }));
 }
 
@@ -1587,7 +1700,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.5".as_ptr(),
+        version: c"1.1.6".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1768,8 +1881,12 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     }
 
     let talk_hook_msg = match unsafe { patches_talk_hook::install() } {
-        Ok(()) => "patches talk hook ok",
+        Ok(()) => {
+            TALK_HOOK_INSTALLED.store(true, Ordering::Release);
+            "patches talk hook ok"
+        }
         Err(e) => {
+            TALK_HOOK_INSTALLED.store(false, Ordering::Release);
             emit_log(format!("patches talk hook skipped: {e}"));
             "patches talk hook skipped"
         }
@@ -1779,16 +1896,17 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
             emit_log(format!(
-                "loaded v1.1.5 Demo (v145 ClassRules + starting random ash + signature before_hp hook + {talk_hook_msg})"
+                "loaded v1.1.6 Demo (v145 ClassRules + starting random ash + signature before_hp hook + {talk_hook_msg})"
             ));
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.5 Demo in safe fallback mode ({talk_hook_msg}): {e}"));
+            emit_log(format!("loaded v1.1.6 Demo in safe fallback mode ({talk_hook_msg}): {e}"));
         }
     }
 
     hud::start();
+    debug_panel::start();
     TOWER_OK
 }
 

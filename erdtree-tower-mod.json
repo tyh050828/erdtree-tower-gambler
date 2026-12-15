@@ -3,7 +3,7 @@
   "name": "赌徒职业",
   "description": "赢了会所嫩模，输了交界地当保安！新职业「赌徒」：全属性 12 均衡开局并自带 500 卢恩启动资金；刀刀掷骰子（1 点哑火 0 伤还倒扣钱，6 点暴击赢筹码），没钱就拿血抵债，含「黄金账簿」等 7 枚赌狗余烬。（适配 v145）",
   "author": "蓝波大人",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "scope": "gameplay",
   "api_version": 1,
   "asset": "gambler_class_plugin.dll",
