@@ -684,7 +684,7 @@ impl PanelRenderer {
                 self.dc_rt.DrawRoundedRectangle(&outer, &border_brush, 1.2 * s, None);
             }
 
-            let title = self.layout("赌徒调试伴生台 [工坊 v1.1.6]", &fmt_title, 300.0 * s, 24.0 * s)?;
+            let title = self.layout("赌徒调试伴生台 [工坊 v1.1.7]", &fmt_title, 300.0 * s, 24.0 * s)?;
             self.draw_text(&title, 12.0 * s, 8.0 * s, &gold_brush);
 
             let info_box = D2D1_ROUNDED_RECT {

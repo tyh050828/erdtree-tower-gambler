@@ -1700,7 +1700,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.gambler".as_ptr(),
-        version: c"1.1.6".as_ptr(),
+        version: c"1.1.7".as_ptr(),
         name: c"赌徒职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1896,12 +1896,12 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
             emit_log(format!(
-                "loaded v1.1.6 Demo (v145 ClassRules + starting random ash + signature before_hp hook + {talk_hook_msg})"
+                "loaded v1.1.7 (v146 ClassRules + starting random ash + signature before_hp hook + {talk_hook_msg})"
             ));
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("loaded v1.1.6 Demo in safe fallback mode ({talk_hook_msg}): {e}"));
+            emit_log(format!("loaded v1.1.7 in safe fallback mode ({talk_hook_msg}): {e}"));
         }
     }
 

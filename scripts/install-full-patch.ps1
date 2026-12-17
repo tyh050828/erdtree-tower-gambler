@@ -8,8 +8,8 @@
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$dllName = 'erdtree_tower_preview_v145.dll'
-$releaseUrl = 'https://github.com/tyh050828/erdtree-tower-gambler/releases/download/full-patch-2.6.0-v145/ErdtreeTower-2.6.0-v145-Gambler-FullPatch.zip'
+$dllName = 'erdtree_tower_preview_v146.dll'
+$releaseUrl = 'https://github.com/tyh050828/erdtree-tower-gambler/releases/download/full-patch-2.6.1-v146/ErdtreeTower-2.6.1-v146-Gambler-FullPatch.zip'
 
 function Test-ModDir([string]$dir) {
     if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) {
@@ -69,13 +69,13 @@ if ($Mode -eq 'install') {
     }
 
     $tempRoot = Join-Path $env:TEMP ('erdtree-gambler-fullpatch-' + [Guid]::NewGuid().ToString('N'))
-    $zipFile = Join-Path $tempRoot 'ErdtreeTower-2.6.0-v145-Gambler-FullPatch.zip'
+    $zipFile = Join-Path $tempRoot 'ErdtreeTower-2.6.1-v146-Gambler-FullPatch.zip'
     $extractDir = Join-Path $tempRoot 'extracted'
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Write-Host '正在从 GitHub Release 下载赌徒 2.6.0 v145 完整原生补丁包...' -ForegroundColor Cyan
+        Write-Host '正在从 GitHub Release 下载赌徒 2.6.1 v146 完整原生补丁包...' -ForegroundColor Cyan
         Write-Host "下载地址：$releaseUrl" -ForegroundColor DarkGray
         try {
             Invoke-WebRequest -Uri $releaseUrl -OutFile $zipFile -UseBasicParsing
@@ -116,8 +116,8 @@ if ($Mode -eq 'install') {
     }
 
     while (-not (Test-ModDir $TargetDir)) {
-        Write-Host "未自动定位到 2.6.0 正式版模组目录（需包含 $dllName）。" -ForegroundColor Yellow
-        $TargetDir = Read-Host '请输入黄金树爬塔 2.6.0 (v145) 模组目录完整路径（或留空取消）'
+        Write-Host "未自动定位到 2.6.1 正式版模组目录（需包含 $dllName）。" -ForegroundColor Yellow
+        $TargetDir = Read-Host '请输入黄金树爬塔 2.6.1 (v146) 模组目录完整路径（或留空取消）'
         if ([string]::IsNullOrWhiteSpace($TargetDir)) {
             Write-Host '已取消操作。'
             exit 1
